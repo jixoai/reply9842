@@ -69,7 +69,35 @@ const (
 // clientProtos 客户端 offer 列表。v2 在前只是意图声明，选择权在服务端
 // （Go 的 negotiateALPN 按服务端列表顺序取第一个交集）。**v1 必须在列**，
 // 否则对老服务端握手失败而不是降级。
-func clientProtos() []string { return []string{ALPNv2, ALPNv1} }
+// ALPNHTTP1 / ALPNH2 标准 HTTP ALPN，仅用于**识别对端不是隧道**。
+//
+// 为什么把它们放进 offer（owner 2026-12-01：「自动识别远端服务的类型」）：
+// 客户端可能被配到一个 HTTP 上游（如 magpie 网关的 443），而那里只认
+// h2/http1.1。原先只 offer reply9842/*，与这类服务端**没有交集**，
+// crypto/tls 直接让握手失败，错误是 "tls: client requested unsupported
+// application protocols" —— 用户完全看不出「对面根本不是隧道服务」。
+//
+// 现在 offer 列表包含标准 HTTP 协议，ALPN 的协商结果本身就成了一枚
+// 协议类型标签：
+//
+//	选中 reply9842/2 → 隧道，且支持 dcz2
+//	选中 reply9842/1 → 隧道，老编码
+//	选中 h2/http1.1  → **不是隧道**（HTTP 上游），上层据此切换或报错
+//
+// 零额外 RTT：协议在握手期就定了。
+//
+// 注意顺序：隧道协议必须排前面。ALPN 由**服务端**按自己的偏好选，
+// 但部分中间设备会看客户端顺序；把 reply9842 放首位不影响 nginx
+// （它不认这两个，只会从它认识的里挑 h2）。
+const (
+	ALPNH2 = "h2"
+	ALPNH1 = "http/1.1"
+)
+
+func clientProtos() []string { return []string{ALPNv2, ALPNv1, ALPNH2, ALPNH1} }
+
+// IsTunnelALPN 判断协商结果是不是隧道协议（false 意味着对面是普通 HTTP 上游）。
+func IsTunnelALPN(p string) bool { return p == ALPNv2 || p == ALPNv1 }
 
 // serverProtos 服务端 accept 列表。enableDcz2=false 时与今天完全一致
 // （只认 v1，老客户端行为、新客户端自动降级都在这一条上成立）。
@@ -649,4 +677,20 @@ func WriteFrame(c *Conn, payload []byte) error {
 	buf[0], buf[1], buf[2], buf[3] = byte(n>>24), byte(n>>16), byte(n>>8), byte(n)
 	copy(buf[4:], payload)
 	return c.Send(buf)
+}
+
+// NegotiatedProtocol 返回握手协商出的 ALPN 名（可能为空：测试手工构造的连接）。
+func (c *Conn) NegotiatedProtocol() string {
+	if c == nil {
+		return ""
+	}
+	return c.proto
+}
+
+// IsTunnel 这条连接对面是隧道服务端（而不是普通 HTTP 上游）。
+//
+// 空串按隧道处理：测试里手工构造的 Conn 没有 TLS 状态，历史语义就是 v1 隧道。
+func (c *Conn) IsTunnel() bool {
+	p := c.NegotiatedProtocol()
+	return p == "" || IsTunnelALPN(p)
 }

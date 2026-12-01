@@ -825,6 +825,9 @@ func (h *handler) getConn(ctx context.Context, approxBytes int64) (lease, error)
 		cand := h.picker.Candidate(choice.Route.ID)
 		conn, err := h.pools.Get(ctx, choice.Route.ID)
 		if err == nil {
+			// 记下协商到的 ALPN：界面要靠它显示「这条线路对面是什么协议」。
+			// 只在成功取到连接时记——建连失败时对面是什么根本无从得知。
+			h.picker.NoteProtocol(choice.Route.ID, conn.NegotiatedProtocol())
 			return lease{conn: conn, routeID: choice.Route.ID, cand: cand, reason: choice.Reason}, nil
 		}
 

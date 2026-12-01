@@ -612,16 +612,17 @@ func TestEditProbeResetOnFieldChange(t *testing.T) {
 	// 假装刚测过一次（成功），并让界面渲染出结果
 	a.editProbe.result = &relayclient.ProbeResult{
 		HandshakeMS: 40, RTTMS: 11, Transport: "tcp", Dcz2: true,
+		Protocol: "隧道 v2（dcz2）", IsTunnel: true,
 	}
 	tt := ui.NewTester(a.view, defaultWinWidth, defaultWinHeight)
-	if !tt.HasText("通了 · 握手 40 ms") {
+	if !tt.HasText("通了 · 隧道 v2（dcz2） · 握手 40 ms") {
 		t.Fatalf("探测结果应显示在编辑区：%q", tt.Texts())
 	}
 
 	// 模拟用户改字段（routeFields 的 onChange 会调 save，里面 reset）
 	a.editProbe.reset()
 	tt2 := ui.NewTester(a.view, defaultWinWidth, defaultWinHeight)
-	if tt2.HasText("通了 · 握手 40 ms") {
+	if tt2.HasText("通了 · 隧道 v2（dcz2）") {
 		t.Fatalf("改字段后旧的探测结果必须消失：%q", tt2.Texts())
 	}
 	// 引导语回来

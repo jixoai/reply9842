@@ -325,6 +325,11 @@ func (a *app) routeSummaryText(r route.Route) string {
 	// 兜底用途仍然保留：未运行时没有质量可显示，此时列出 server 至少让
 	// 用户确认「这条线路指向哪儿」。
 	loc := r.Server
+	// 协议标签：从建连协商结果取（只有真连过才知道对面是什么）。
+	// 紧跟地址——「连哪儿」和「对面是什么协议」是一组信息。
+	if proto := a.routeProtocolText(r.ID); proto != "" {
+		loc += "　" + proto
+	}
 	if r.Proxy != "" {
 		loc += "　经 " + r.Proxy
 	}
@@ -993,11 +998,13 @@ func (a *app) probeRow(c *ui.Context, p *glass.Palette, key string,
 				TextColor(p.DangerText).MaxLines(3).Grow(1)
 		case probe.result != nil:
 			pr := probe.result
-			txt := fmt.Sprintf("通了 · 握手 %d ms · 往返 %d ms · %s",
-				pr.HandshakeMS, pr.RTTMS, strings.ToUpper(pr.Transport))
-			if pr.Dcz2 {
-				txt += " · dcz2"
+			// 协议类型放在**最前面**：它回答「对面是什么」，比握手耗时更根本。
+			// Protocol 为空时整段省略（否则会出现「通了 ·  · 握手」的空档）。
+			txt := "通了"
+			if pr.Protocol != "" {
+				txt += " · " + pr.Protocol
 			}
+			txt += fmt.Sprintf(" · 握手 %d ms · 往返 %d ms", pr.HandshakeMS, pr.RTTMS)
 			ui.Text(c, txt).FontSize(10).TextColor(p.Success).Grow(1).SingleLine()
 		case !canProbe:
 			// 按钮此时是禁用的，再写「建议先测一次」就是在提示一个当前
@@ -1009,4 +1016,31 @@ func (a *app) probeRow(c *ui.Context, p *glass.Palette, key string,
 				TextColor(p.Tertiary).Grow(1).SingleLine()
 		}
 	})
+}
+
+// routeProtocolText 这条线路最近一次建连协商到的协议标签（没连过则为空）。
+//
+// 为什么要有（owner 2026-12-01）：「我们要能显示线路的协议类型，不然都分不
+// 清楚背后用的是什么协议」。同一个 host:port 可能指向 relay-server（隧道）
+// 或普通 HTTP 上游，只看地址分不出来；配错端口的典型表现是「TLS 能过、
+// 一发帧就断」，没有这个标签用户会误以为线路本身坏了。
+func (a *app) routeProtocolText(id string) string {
+	for _, s := range a.routeSnaps {
+		if s.ID != id || s.Protocol == "" {
+			continue
+		}
+		switch s.Protocol {
+		case "reply9842/2":
+			return "隧道v2"
+		case "reply9842/1":
+			return "隧道v1"
+		case "h2":
+			return "HTTP/2（非隧道！）"
+		case "http/1.1":
+			return "HTTP/1.1（非隧道！）"
+		default:
+			return s.Protocol
+		}
+	}
+	return ""
 }

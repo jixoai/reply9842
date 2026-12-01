@@ -97,6 +97,16 @@ type Candidate struct {
 	// probeFailures 该线路累计的「探测失败」次数，用于指数退避。
 	// 成功拿到样本后不再走探测通道，这个计数自然失去意义（不必清零）。
 	probeFailures int
+
+	// protocol 该线路最近一次建连协商到的 ALPN 名（"reply9842/2" 等）。
+	//
+	// 为什么存在（owner 2026-12-01：「我们要能显示线路的协议类型，不然都分不
+	// 清楚背后用的是什么协议」）：同一个 host:port 可能指向 relay-server 或
+	// 普通 HTTP 上游，从地址上看不出来。配上错端口的典型表现是「TLS 能过、
+	// 一发帧就断」，没有这个标签用户会误以为线路本身坏了。
+	//
+	// 由 handler 在建连成功后写入（见 NoteProtocol），只读展示用。
+	protocol string
 }
 
 // Picker 跨线路择路（并发安全）。
@@ -405,6 +415,10 @@ type Snapshot struct {
 	Picked        int64   `json:"picked"`
 	// Est1MB 以 1 MB 为参照点的预计耗时（ms），让用户直观比较线路
 	Est1MB int64 `json:"est_1mb_ms"`
+
+	// Protocol 最近一次建连协商到的 ALPN 名（空 = 还没连过）。
+	// 界面据此显示「隧道 v2」「HTTP/2 上游（非隧道）」等标签。
+	Protocol string `json:"protocol,omitempty"`
 }
 
 // Snapshots 全部线路的质量快照。
@@ -429,6 +443,7 @@ func (p *Picker) Snapshots() []Snapshot {
 			ConsecFails:   consec,
 			SuccessRate:   c.Model.SuccessRate(),
 			Picked:        p.picked[c.Route.ID],
+			Protocol:      c.protocol,
 		}
 		if ok {
 			if est, known := c.Model.Estimate(1024 * 1024); known {
@@ -438,4 +453,19 @@ func (p *Picker) Snapshots() []Snapshot {
 		out = append(out, s)
 	}
 	return out
+}
+
+// NoteProtocol 记录某条线路最近一次建连协商到的 ALPN。
+//
+// 由 relayclient 在拿到连接后调用（那一刻才知道对面是什么）。
+// 未知线路 ID 直接忽略：线路可能刚被删掉，而建连是异步的。
+func (p *Picker) NoteProtocol(id, alpn string) {
+	if alpn == "" {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if c := p.byID[id]; c != nil {
+		c.protocol = alpn
+	}
 }

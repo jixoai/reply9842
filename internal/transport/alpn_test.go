@@ -219,10 +219,29 @@ func TestServerProtos(t *testing.T) {
 	if len(got) != 2 || got[0] != ALPNv2 || got[1] != ALPNv1 {
 		t.Errorf("serverProtos(true) = %v，期望 [%s %s]（顺序=服务端偏好）", got, ALPNv2, ALPNv1)
 	}
-	// 客户端必须两个都 offer，且不接受其它形态
+	// 客户端的 offer 列表：隧道协议必须在**最前面**，标准 HTTP ALPN 只能排在后面。
+	//
+	// 为什么必须含 h2/http1.1（2026-12-01「自动识别远端服务的类型」）：
+	// 对端若是普通 HTTP 上游（如 magpie 的 443），只 offer reply9842/* 会因
+	// 「无交集」直接握手失败，错误是 "tls: client requested unsupported
+	// application protocols" —— 用户看不出对面根本不是隧道服务。
+	// 加上标准 ALPN 后，协商结果本身就标出了对端类型。
+	//
+	// 为什么隧道协议必须在前：ALPN 由服务端按自身偏好选，但部分中间设备
+	// 会看客户端顺序；把 reply9842 放首位不影响 nginx（它只认 h2/http1.1）。
 	cp := clientProtos()
-	if len(cp) != 2 || cp[0] != ALPNv2 || cp[1] != ALPNv1 {
-		t.Errorf("clientProtos() = %v，期望 [%s %s]", cp, ALPNv2, ALPNv1)
+	if len(cp) != 4 || cp[0] != ALPNv2 || cp[1] != ALPNv1 ||
+		cp[2] != ALPNH2 || cp[3] != ALPNH1 {
+		t.Errorf("clientProtos() = %v，期望 [%s %s %s %s]（隧道在前、HTTP 垫后）",
+			cp, ALPNv2, ALPNv1, ALPNH2, ALPNH1)
+	}
+	// 前两位必须仍是隧道协议：老服务端只认 v1，会从列表里挑它。
+	if !IsTunnelALPN(cp[0]) || !IsTunnelALPN(cp[1]) {
+		t.Errorf("前两位必须是隧道协议，实际 %v", cp[:2])
+	}
+	// 后两位必须**不是**隧道协议（否则 IsTunnelALPN 的分叉失去意义）
+	if IsTunnelALPN(ALPNH2) || IsTunnelALPN(ALPNH1) {
+		t.Error("h2 / http1.1 不应被判为隧道协议")
 	}
 	if ALPNv1 != "reply9842/1" || ALPNv2 != "reply9842/2" {
 		t.Errorf("ALPN 字面量漂移：v1=%q v2=%q（线上老客户端依赖 v1 的字节不变）", ALPNv1, ALPNv2)

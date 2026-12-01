@@ -33,6 +33,33 @@ type ProbeResult struct {
 	Transport string
 	// Dcz2 对端是否支持 dcz2（RFC 9842 §5）。旧服务端只认私有 dcz。
 	Dcz2 bool
+	// Protocol 对端类型的人类可读标签，直接显示在界面上。
+	//
+	// 为什么需要（owner 2026-12-01：「我们要能显示线路的协议类型，不然都分
+	// 不清楚背后用的是什么协议」）：同一个地址可能指向 relay-server（隧道）
+	// 或普通 HTTP 上游（magpie 网关），用户从地址上看不出区别。
+	Protocol string
+	// IsTunnel 对端是不是 relay-server。false 表示它回了标准 HTTP ALPN
+	// （h2 / http/1.1），即普通 HTTP 上游——此时隧道帧发过去必然失败。
+	IsTunnel bool
+}
+
+// protocolLabel 把 ALPN 协商结果翻译成界面上的说法。
+func protocolLabel(alpn string) (label string, isTunnel bool) {
+	switch alpn {
+	case transport.ALPNv2:
+		return "隧道 v2（dcz2）", true
+	case transport.ALPNv1:
+		return "隧道 v1（dcz）", true
+	case transport.ALPNH2:
+		return "HTTP/2 上游（非隧道）", false
+	case transport.ALPNH1:
+		return "HTTP/1.1 上游（非隧道）", false
+	case "":
+		return "未知（未协商 ALPN）", true
+	default:
+		return alpn, false
+	}
 }
 
 // ProbeRoute 用一条线路真实拨号并 Ping 一次。
@@ -72,10 +99,24 @@ func ProbeRoute(ctx context.Context, r route.Route, insecure bool) (ProbeResult,
 	}
 	defer conn.Close()
 
+	alpn := conn.NegotiatedProtocol()
+	label, isTunnel := protocolLabel(alpn)
 	res := ProbeResult{
 		HandshakeMS: time.Since(start).Milliseconds(),
 		Transport:   string(conn.Kind()),
 		Dcz2:        conn.SupportsDcz2(),
+		Protocol:    label,
+		IsTunnel:    isTunnel,
+	}
+
+	// 对面不是隧道：立刻给出结论，不要往 HTTP 上游发隧道帧。
+	//
+	// 这是 owner 实测踩到的场景——把 server 配成 magpie 的 443，TLS 能过，
+	// 但对面是 HTTP 网关。原先的报错只有一句 "tls: EOF"，完全看不出
+	// 「这个地址根本不是 relay-server」。
+	if !isTunnel {
+		return res, fmt.Errorf("对面的地址是 %s，不是 reply9842 的隧道服务端。"+
+			"隧道需要连 relay-server 的端口（默认 28443）", label)
 	}
 
 	// 拨号期间用户可能已经点了「取消测试」：先看一眼 ctx，
