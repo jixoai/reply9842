@@ -156,7 +156,7 @@ func TestForgetKeepsOthers(t *testing.T) {
 // 真实 e2e 抓出的缺陷：不丢的话会成为「每次都 miss、每次都全量」的稳定劣化。
 func TestForgetRemovesBaseline(t *testing.T) {
 	f := New(t.TempDir(), 1)
-	body := makeBody(1024, 0, 'x')
+	body := makeBody(8192, 0, 'x') // ≥4KB 才会进候选（<4KB 永不参与选基线）
 	h := f.Remember(body)
 
 	if !f.Forget(h) {

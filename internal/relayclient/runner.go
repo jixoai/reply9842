@@ -539,7 +539,8 @@ func (r *Runner) Start() error {
 
 	// 基线 body 落盘，堆上只留块指纹：日志目录旁建 baselines/，
 	// 与 -log 同生命周期（测试用临时目录时也自动隔离）。
-	finder := basefind.New(filepath.Join(filepath.Dir(c.LogPath), "baselines"), c.HistoryMB)
+	baseDir := filepath.Join(filepath.Dir(c.LogPath), "baselines")
+	finder := basefind.New(baseDir, c.HistoryMB)
 	h := &handler{
 		cfg: c, pools: pools, picker: picker, finder: finder, col: col, logger: logger,
 		// 续传路径需要一个"当前线路"的 Dialer（走池之外的直连）。
@@ -584,7 +585,11 @@ func (r *Runner) Start() error {
 			}
 		}
 		logger.Printf("  delta 门槛  >=%d 字节（块复用率>=50%%）", c.MinDelta)
-		logger.Printf("  基线历史    %d MB（落盘 %s）", c.HistoryMB, filepath.Join(filepath.Dir(c.LogPath), "baselines"))
+		if fe := finder.Err(); fe != nil {
+			logger.Printf("  基线历史    %d MB（落盘不可用：%v，已退化为内存模式）", c.HistoryMB, fe)
+		} else {
+			logger.Printf("  基线历史    %d MB（落盘 %s）", c.HistoryMB, baseDir)
+		}
 		logger.Printf("  日志        %s", c.LogPath)
 	}
 
@@ -623,10 +628,16 @@ func (r *Runner) Stop(ctx context.Context) error {
 	// 用户在服务端看到一批不消失的连接，且下次 Start 会再建一批。
 	r.mu.Lock()
 	pools := r.pools
-	r.pools, r.picker = nil, nil
+	finder := r.finder
+	r.pools, r.picker, r.finder = nil, nil, nil
 	r.mu.Unlock()
 	if pools != nil {
 		pools.Close()
+	}
+	// 停止即回收基线落盘目录：Stop 之后不再有请求，留着的文件只会在
+	// 「下次启动前」白占 history-mb 的磁盘；下次 Start 会重建 Finder。
+	if finder != nil {
+		finder.Close()
 	}
 
 	r.logf("已停止监听")
@@ -906,12 +917,23 @@ func (h *handler) releaseWith(l lease, bytes int64, wire time.Duration, reusable
 const deltaHitFloor = 4 << 10
 
 func estimateWireBytes(finder *basefind.Finder, body []byte, minDelta int) int64 {
+	est, _, _ := estimateWire(finder, body, minDelta)
+	return est
+}
+
+// estimateWire 同 estimateWireBytes，并把选中的基线一并返回。
+//
+// 为什么把基线带出来：Handler 里选路要 Pick 一次、编码还要再 Pick 一次——
+// 两遍窗口哈希、两遍候选扫描，命中时还要读两次盘；更要命的是两次 Pick
+// 之间若发生淘汰，择路用的基线和实际编码用的可能不是同一条。一次算清、
+// 两处共用，语义与开销都更稳。
+func estimateWire(finder *basefind.Finder, body []byte, minDelta int) (int64, codec.Hash, []byte) {
 	n := int64(len(body))
 	if n <= 0 {
-		return 0
+		return 0, codec.Hash{}, nil
 	}
 	if int(n) < minDelta {
-		return n // 小请求：编码后与明文同阶（或更小），不会误判
+		return n, codec.Hash{}, nil // 小请求：编码后与明文同阶（或更小），不会误判
 	}
 
 	// 命中基线时**不能**一律估「几百字节」。
@@ -924,7 +946,7 @@ func estimateWireBytes(finder *basefind.Finder, body []byte, minDelta int) int64
 	//
 	// 正确的量是「没被基线覆盖的那部分」：未覆盖字节数按 zstd 经验比 0.2 估，
 	// 再与下限取大（命中时协议开销确实很小）。
-	_, base, reused := finder.PickWithReuse(body)
+	bh, base, reused := finder.PickWithReuse(body)
 	if base != nil {
 		remaining := n - int64(reused)
 		if remaining < 0 {
@@ -934,7 +956,7 @@ func estimateWireBytes(finder *basefind.Finder, body []byte, minDelta int) int64
 		if est < deltaHitFloor {
 			est = deltaHitFloor
 		}
-		return est
+		return est, bh, base
 	}
 	// 无基线：zstd 经验比 0.2（实测 dcz(L19) 在真实 Agent 请求上压到 0.2 左右），
 	// 下限 1 KB 避免极小值把择路推给"看起来零成本"的线路。
@@ -944,7 +966,7 @@ func estimateWireBytes(finder *basefind.Finder, body []byte, minDelta int) int64
 	if est < 1024 {
 		est = 1024
 	}
-	return est
+	return est, codec.Hash{}, nil
 }
 
 // multiServer 当前配置是否包含指向**不同 server**的多条线路。
@@ -1013,7 +1035,7 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	//
 	// 择路的体积口径：**预估的隧道传输量**，不是明文 body 长度。
 	// 见 estimateWireBytes 的注释（delta 命中时两者差 4 个数量级）。
-	estWire := estimateWireBytes(h.finder, body, h.cfg.MinDelta)
+	estWire, pickHash, pickBody := estimateWire(h.finder, body, h.cfg.MinDelta)
 
 	l, err := h.getConn(r.Context(), estWire)
 	if err != nil {
@@ -1075,8 +1097,9 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			payload = body
 		}
 	default:
-		// 大请求：尝试 delta
-		bh, bb := h.finder.Pick(body)
+		// 大请求：尝试 delta。基线直接复用择路那次 Pick 的结果，
+		// 不再二次扫描/二次读盘（见 estimateWire 的注释）。
+		bh, bb := pickHash, pickBody
 		if !bh.IsZero() {
 			// 增量路径用更省内存的档位：字典命中部分与 level 无关，
 			// 详见 codec.PickDeltaLevel 的实测表。
@@ -1204,7 +1227,9 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 					// 私有 dcz，会回 unknown encoding）；反向（dcz → v2 连接）
 					// 兼容，v2 服务端两种都解，不必重编。
 					if enc == meta.EncDcz2 && !c2.SupportsDcz2() && baseBody != nil {
-						lvl := codec.PickLevel(len(body))
+						// 与主增量路径同一个档位：字典命中的部分与 level 无关，
+						// 用 best 档只会让每请求峰值堆回到 ~84MB。
+						lvl := codec.PickDeltaLevel(len(body))
 						if z2, derr := codec.EncodeDcz(body, baseHash, lvl, baseBody); derr == nil {
 							reqHead.Encoding = meta.EncDcz
 							reqHead.BodyLen = int64(len(z2))

@@ -30,6 +30,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 
 	"github.com/jixoai/reply9842/internal/codec"
@@ -60,13 +61,14 @@ const minReuseRatio = 0.5
 
 // Finder 客户端历史窗口
 type Finder struct {
-	mu     sync.Mutex
-	dir    string // body 落盘目录；空串=落盘不可用，退化为内存
-	budget int64  // 总字节预算
-	used   int64
-	items  []*candidate // 新→旧
-	seed   maphash.Seed // 块哈希种子（同一 Finder 内自洽即可）
-	err    error        // 落盘不可用的原因（仅供启动日志）
+	mu      sync.Mutex
+	dir     string // body 落盘目录；空串=落盘不可用，退化为内存
+	budget  int64  // 总字节预算
+	used    int64
+	items   []*candidate // 新→旧
+	seed    maphash.Seed // 块哈希种子（同一 Finder 内自洽即可）
+	err     error        // 落盘不可用的原因（仅供启动日志）
+	created bool         // 目录是否由本实例创建（Close 只删自己建的）
 }
 
 type candidate struct {
@@ -93,28 +95,75 @@ func New(dir string, budgetMB int64) *Finder {
 			f.err = err
 			return f
 		}
-		f.dir = d
+		f.dir, f.created = d, true
 		return f
 	}
-	// 目录归属本进程：清掉上一次运行的残留。
-	if err := os.RemoveAll(dir); err != nil {
-		f.err = err
+	// 只清理「本包命名规则」的文件，绝不 RemoveAll。
+	//
+	// 这个目录是日志目录旁的公共位置：GUI 与 CLI 可能指向同一处，用户也可能
+	// 在里面放别的东西。清理范围严格限定为 64 位十六进制命名的 *.bin/*.tmp，
+	// 且只删文件、不删目录。
+	if st, err := os.Stat(dir); err == nil && st.IsDir() {
+		cleanOwnFiles(dir)
+		f.dir = dir
 		return f
 	}
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		f.err = err
 		return f
 	}
-	f.dir = dir
+	f.dir, f.created = dir, true
 	return f
 }
 
+// cleanOwnFiles 删掉目录里符合本包命名规则的文件。
+func cleanOwnFiles(dir string) {
+	ents, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	for _, e := range ents {
+		if e.IsDir() || !isOwnName(e.Name()) {
+			continue
+		}
+		_ = os.Remove(filepath.Join(dir, e.Name()))
+	}
+}
+
+// isOwnName 判断文件名是否是 basefind 的产物：64 个十六进制字符 + .bin/.tmp。
+func isOwnName(name string) bool {
+	base, ok := strings.CutSuffix(name, ".bin")
+	if !ok {
+		base, ok = strings.CutSuffix(name, ".tmp")
+	}
+	if !ok || len(base) != 64 {
+		return false
+	}
+	for i := 0; i < len(base); i++ {
+		c := base[i]
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return true
+}
+
 // Err 返回落盘不可用的原因（nil 表示正常）。
-func (f *Finder) Err() error { return f.err }
+func (f *Finder) Err() error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.err
+}
 
 // Remember 记录一次已发出的 body。同一内容只存一份。
 func (f *Finder) Remember(body []byte) codec.Hash {
 	h := codec.Sum(body)
+	// 小于一个块的 body 永远不可能被选中（Pick 至少要一个 4KB 窗口）。
+	// 旧实现留在内存里几乎免费；落盘后每条至少占一个 4KB 文件块，海量小
+	// 请求（探针/OPTIONS）会把预算换成几万个文件。直接不记。
+	if len(body) < blockSize {
+		return h
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
@@ -138,7 +187,7 @@ func (f *Finder) Remember(body []byte) codec.Hash {
 			c.path = path
 		}
 	} else {
-		c.body = body
+		c.body = append([]byte(nil), body...)
 	}
 
 	f.items = append([]*candidate{c}, f.items...)
@@ -222,6 +271,9 @@ func (f *Finder) PickWithReuse(newBody []byte) (codec.Hash, []byte, int) {
 	}
 
 	for _, c := range items {
+		if c.size < blockSize {
+			continue // 与旧实现一致：不足一个块的基线永不参与
+		}
 		reused := scanReuse(wins, c.sketch, c.size)
 		if float64(reused)/float64(c.size) < minReuseRatio {
 			continue
@@ -272,6 +324,11 @@ func (c *candidate) loadBody() ([]byte, bool) {
 	if err != nil {
 		return nil, false
 	}
+	// 截断/被替换成别的内容：宁可不选，也不要拿错字典去编码
+	// （dcz 会报 hash mismatch，dcz2 要等服务端回 delta-miss 才发现）。
+	if len(b) != c.size {
+		return nil, false
+	}
 	return b, true
 }
 
@@ -304,11 +361,13 @@ func (f *Finder) Clear() {
 func (f *Finder) Close() {
 	f.Clear()
 	f.mu.Lock()
-	dir := f.dir
+	dir, created := f.dir, f.created
 	f.dir = ""
 	f.mu.Unlock()
-	if dir != "" {
-		_ = os.RemoveAll(dir)
+	// 只删自己创建的目录，且只在它为空时成功（os.Remove 不递归）。
+	// 目录若原本就存在（别人建的），连同别人的内容一起删是越权。
+	if created && dir != "" {
+		_ = os.Remove(dir)
 	}
 }
 
@@ -356,8 +415,9 @@ func sketchFor(seed maphash.Seed, b []byte) []uint64 {
 
 // writeAtomic 先写临时文件再 rename，避免崩溃留下半截 body 被后续当成基线。
 func writeAtomic(path string, body []byte) error {
-	tmp := path + ".tmp"
+	tmp := strings.TrimSuffix(path, ".bin") + ".tmp"
 	if err := os.WriteFile(tmp, body, 0o600); err != nil {
+		_ = os.Remove(tmp)
 		return err
 	}
 	if err := os.Rename(tmp, path); err != nil {

@@ -220,3 +220,23 @@ func TestCompressConcurrentSameDict(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// TestPickDeltaLevel 增量路径的档位边界。
+//
+// 为什么它必须与 PickLevel 不同：klauspost 的 best 档（L10+）按窗口级建表，
+// 1.8MB 请求 + 1.8MB 字典的编码器峰值堆 84MB；L9 只要 24MB，而增量载荷
+// 只差 2%（332B vs 339B）。这里的边界值就是把「≤8MB 用 9」钉死。
+func TestPickDeltaLevel(t *testing.T) {
+	cases := []struct{ size, want int }{
+		{16 << 10, 9},
+		{2 << 20, 9},
+		{8 << 20, 9},
+		{8<<20 + 1, 6},
+		{40 << 20, 6},
+	}
+	for _, c := range cases {
+		if got := PickDeltaLevel(c.size); got != c.want {
+			t.Errorf("PickDeltaLevel(%d) = %d, want %d", c.size, got, c.want)
+		}
+	}
+}

@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync"
 	"testing"
 )
@@ -241,5 +242,93 @@ func TestConcurrentRememberPick(t *testing.T) {
 	// 预算 8MB、每条 128KB，最终不超过预算
 	if f.Bytes() > 8<<20 {
 		t.Fatalf("超预算: %d", f.Bytes())
+	}
+}
+
+// TestShortBodiesNeverBecomeCandidates 0/1KB 的 body 不能进候选。
+//
+// 回归背景（独立复核用 overlay 用例实证）：0 长度基线的比率是 0/0=NaN，
+// `NaN < 0.5` 为 false，于是它会被当成「命中」返回空字典，让编码报错并
+// 退回全量——而历史里其实有可用的大基线。旧实现靠 `len(base) < blockSize`
+// 跳过，改造时漏掉了这个守卫。
+func TestShortBodiesNeverBecomeCandidates(t *testing.T) {
+	f := New(t.TempDir(), 64)
+	f.Remember(nil)
+	f.Remember(make([]byte, 1024))
+	if f.Len() != 0 {
+		t.Fatalf("短 body 不应进候选，实际 %d 条", f.Len())
+	}
+	big := randBody(61, 256<<10)
+	f.Remember(big)
+	if f.Len() != 1 {
+		t.Fatalf("大 body 应进候选，实际 %d 条", f.Len())
+	}
+	h, b, reused := f.PickWithReuse(mutate(big, 62, 0))
+	if h.IsZero() || len(b) != len(big) || reused == 0 {
+		t.Fatalf("应选中大基线：hash=%v len=%d reused=%d", h.IsZero(), len(b), reused)
+	}
+	// 再来一次空 body，确认不会挤到队首影响后续选择
+	f.Remember(nil)
+	if h2, b2, _ := f.PickWithReuse(mutate(big, 63, 0)); h2.IsZero() || len(b2) == 0 {
+		t.Fatal("空 body 之后仍应选中大基线")
+	}
+}
+
+// TestTruncatedFileSkipped 文件被截断时不能拿半截字典去编码。
+func TestTruncatedFileSkipped(t *testing.T) {
+	dir := t.TempDir()
+	f := New(dir, 64)
+	base := randBody(71, 128<<10)
+	f.Remember(base)
+	ents, _ := os.ReadDir(dir)
+	if len(ents) != 1 {
+		t.Fatalf("应有 1 个文件，实际 %d", len(ents))
+	}
+	path := filepath.Join(dir, ents[0].Name())
+	if err := os.Truncate(path, 1000); err != nil {
+		t.Fatalf("truncate: %v", err)
+	}
+	if h, b, _ := f.PickWithReuse(mutate(base, 72, 0)); !h.IsZero() || b != nil {
+		t.Fatal("截断的文件应被跳过（返回零哈希）")
+	}
+}
+
+// TestForeignFilesSurvive 目录里不属于本包的文件不能被清理动作删掉。
+func TestForeignFilesSurvive(t *testing.T) {
+	dir := t.TempDir() // 已存在的目录：created=false
+	foreign := filepath.Join(dir, "keep-me.txt")
+	if err := os.WriteFile(foreign, []byte("用户自己的东西"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// 放一个符合命名规则的残留，应被清掉
+	stale := filepath.Join(dir, strings.Repeat("a", 64)+".bin")
+	if err := os.WriteFile(stale, []byte("stale"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	f := New(dir, 64)
+	f.Remember(randBody(81, 64<<10))
+	f.Close()
+
+	if _, err := os.Stat(foreign); err != nil {
+		t.Fatalf("外部文件被删了: %v", err)
+	}
+	if _, err := os.Stat(stale); !os.IsNotExist(err) {
+		t.Fatalf("本包命名规则的残留应被清掉，err=%v", err)
+	}
+	// Close 不能删别人建的目录
+	if _, err := os.Stat(dir); err != nil {
+		t.Fatalf("预存在的目录被删了: %v", err)
+	}
+}
+
+// TestOwnDirRemovedOnClose 自己创建的目录在 Close 后应消失。
+func TestOwnDirRemovedOnClose(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "baselines") // 不存在 → created=true
+	f := New(dir, 64)
+	f.Remember(randBody(82, 64<<10))
+	f.Close()
+	if _, err := os.Stat(dir); !os.IsNotExist(err) {
+		t.Fatalf("自己建的目录应被删除，err=%v", err)
 	}
 }
