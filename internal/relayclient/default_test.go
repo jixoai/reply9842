@@ -10,6 +10,7 @@ import (
 // 2026-11-14 起默认目标改成**域名**（magpie.aiweb.xin），理由：
 //   - SNI 就是它自己，客户端不需要第二栏
 //   - DNS 已切香港，IP 变化只改 DNS，客户端不用动
+//
 // 曾经的坑仍要守住：默认目标若是 IP 而没有 SNI，TLS 必然报
 // `x509: cannot validate certificate for <ip> ... no IP SANs`。
 func TestDefaultsAreConnectable(t *testing.T) {
