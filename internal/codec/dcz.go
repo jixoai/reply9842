@@ -176,6 +176,24 @@ func PickLevel(bodySize int) int {
 	}
 }
 
+// PickDeltaLevel 为「带基线的增量编码」选 level。
+//
+// 为什么它与 PickLevel 不同（实测 2026-12-01，1.8MB agent 请求）：
+//
+//	level | dcz2 载荷 | 编码器峰值堆
+//	L19   |   332 B   |  84 MB   ← klauspost 的 best 档（L10+）按窗口级建表
+//	L9    |   339 B   |  24 MB
+//
+// 增量里绝大多数字节由字典直接命中（copy 指令，与 level 无关），level 只
+// 影响「没命中的新增部分」——在 332B 的载荷上差 7 字节。用 2% 的载荷换
+// 60MB 的每请求峰值，对客户端是明显划算的。
+func PickDeltaLevel(bodySize int) int {
+	if bodySize <= 8<<20 {
+		return 9
+	}
+	return 6
+}
+
 // Compress 用 zstd 压缩（无字典或带字典）
 func Compress(body []byte, level int, dict []byte) ([]byte, error) {
 	e, k, err := pool.acquire(level, dict)

@@ -70,7 +70,7 @@ func TestBlockReuseOnRealSamples(t *testing.T) {
 
 // TestPickSkipsLeadingDivergence 覆盖真实场景：开头几十字节不同，之后大量相同。
 func TestPickSkipsLeadingDivergence(t *testing.T) {
-	f := New(64)
+	f := New(t.TempDir(), 64)
 
 	// 构造：前 64 字节不同，之后 200KB 相同
 	head1 := bytes.Repeat([]byte{'A'}, 64)

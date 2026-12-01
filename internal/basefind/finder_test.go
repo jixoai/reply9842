@@ -14,7 +14,7 @@ func makeBody(prefixLen, tailLen int, tail byte) []byte {
 }
 
 func TestPickFindsPrefixMatch(t *testing.T) {
-	f := New(64)
+	f := New(t.TempDir(), 64)
 	base := makeBody(65536, 100, 'x')
 	f.Remember(base)
 
@@ -30,7 +30,7 @@ func TestPickFindsPrefixMatch(t *testing.T) {
 }
 
 func TestPickRejectsLowReuse(t *testing.T) {
-	f := New(64)
+	f := New(t.TempDir(), 64)
 	// 历史体：前 100 字节 a，后 9000 字节 x
 	f.Remember(makeBody(100, 9000, 'x'))
 
@@ -44,7 +44,7 @@ func TestPickRejectsLowReuse(t *testing.T) {
 }
 
 func TestPickNewestFirst(t *testing.T) {
-	f := New(64)
+	f := New(t.TempDir(), 64)
 	old := makeBody(65536, 100, 'x')
 	f.Remember(old)
 	newer := makeBody(65536, 100, 'y')
@@ -62,7 +62,7 @@ func TestPickNewestFirst(t *testing.T) {
 
 func TestByteBudgetEviction(t *testing.T) {
 	// 预算 1MB，每条约 400KB，最多存 2 条
-	f := New(1)
+	f := New(t.TempDir(), 1)
 	for i := 0; i < 5; i++ {
 		f.Remember(makeBody(400000, 4096, byte('a'+i)))
 	}
@@ -76,7 +76,7 @@ func TestByteBudgetEviction(t *testing.T) {
 }
 
 func TestDedupSameBody(t *testing.T) {
-	f := New(64)
+	f := New(t.TempDir(), 64)
 	b := makeBody(65536, 100, 'x')
 	f.Remember(b)
 	f.Remember(b)
@@ -87,7 +87,7 @@ func TestDedupSameBody(t *testing.T) {
 }
 
 func TestNoHistory(t *testing.T) {
-	f := New(64)
+	f := New(t.TempDir(), 64)
 	h, body := f.Pick(makeBody(65536, 100, 'x'))
 	if !h.IsZero() || body != nil {
 		t.Fatal("empty finder should return zero hash")
@@ -100,7 +100,7 @@ func TestNoHistory(t *testing.T) {
 // 按「占新请求」算：1000/3000 = 33% → 会误判为不值得
 // 按「占基线」算：  1000/1000 = 100% → 正确判定值得（整个字典都被复用）
 func TestPickRatioAgainstBaseline(t *testing.T) {
-	f := New(64)
+	f := New(t.TempDir(), 64)
 	base := bytes.Repeat([]byte{'a'}, 65536)
 	f.Remember(base)
 
@@ -116,7 +116,7 @@ func TestPickRatioAgainstBaseline(t *testing.T) {
 
 // 反向场景：基线比新请求长得多，前缀只占基线一小部分 → 应拒绝
 func TestPickRejectsWhenBaselineMostlyUnused(t *testing.T) {
-	f := New(64)
+	f := New(t.TempDir(), 64)
 	// 基线 10000 字节：前 100 是 a，后 9900 是 x
 	base := append(bytes.Repeat([]byte{'a'}, 4096), bytes.Repeat([]byte{'x'}, 400000)...)
 	f.Remember(base)
@@ -132,7 +132,7 @@ func TestPickRejectsWhenBaselineMostlyUnused(t *testing.T) {
 
 // Forget 只删指定那条，其它基线保留
 func TestForgetKeepsOthers(t *testing.T) {
-	f := New(1)
+	f := New(t.TempDir(), 1)
 	// 两条内容完全不同、且各自够长（Pick 要求基线 >= blockSize）
 	a := makeBody(8192, 0, 'a')
 	b := bytes.Repeat([]byte{'b'}, 8192)
@@ -155,7 +155,7 @@ func TestForgetKeepsOthers(t *testing.T) {
 // Forget 丢掉指定基线（跨 server 的 delta-miss 会触发它）。
 // 真实 e2e 抓出的缺陷：不丢的话会成为「每次都 miss、每次都全量」的稳定劣化。
 func TestForgetRemovesBaseline(t *testing.T) {
-	f := New(1)
+	f := New(t.TempDir(), 1)
 	body := makeBody(1024, 0, 'x')
 	h := f.Remember(body)
 

@@ -94,7 +94,7 @@ func newServeFlags(c *relayclient.Config) *flag.FlagSet {
 	fs.StringVar(&c.Transport, "transport", c.Transport, "传输: auto|quic|tcp")
 	fs.BoolVar(&c.Insecure, "insecure", false, "跳过服务端证书校验（自签观察期）")
 	fs.IntVar(&c.MinDelta, "min-delta", c.MinDelta, "小于此字节数的请求体不做 delta")
-	fs.Int64Var(&c.HistoryMB, "history-mb", c.HistoryMB, "基线历史总字节预算（MB）")
+	fs.Int64Var(&c.HistoryMB, "history-mb", c.HistoryMB, "基线历史总字节预算（MB，body 落盘、内存只留块指纹）")
 	fs.StringVar(&c.CaptureDir, "capture-dir", "", "采样目录：把请求体原样落盘供离线分析（留空不采）")
 	fs.IntVar(&c.CaptureN, "capture-n", c.CaptureN, "最多采样多少条")
 	fs.IntVar(&c.MaxResume, "max-resume", c.MaxResume, "断线后最大续传重试次数（0=不续传）")

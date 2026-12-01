@@ -29,3 +29,6 @@
 /smokeprobe
 
 .env
+
+# 任务 worktree（AGENTS 约定统一收容于此）
+/.worktrees/

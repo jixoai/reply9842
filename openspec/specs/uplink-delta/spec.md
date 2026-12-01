@@ -51,27 +51,49 @@ content dictionary（私有 dictID `0x52463938`）。编码端与服务端的 di
 - **WHEN** 不同会话的请求（块哈希命中率仅 1.4–2.2%）
 - **THEN** 不选它当基线，改走无字典 zstd，不产生「错字典」导致的语义错乱
 
-### Requirement: 历史窗口按字节预算而非条数淘汰
+### Requirement: 历史窗口按字节预算淘汰，body 落盘、内存只留指纹
 
 客户端历史表 SHALL 按总字节预算（`-history-mb`，默认 64 MB）淘汰最旧条目，而不是按
 条数。同一内容只存一份。不做 LRU：会话单调推进，新请求天然更可能当基线，FIFO 就够。
 
-落地证据：`internal/basefind/finder.go:53`（`New(budgetMB)`）、
-`internal/basefind/finder.go:61`（`Remember`）、
-`internal/relayclient/runner.go:49`（`DefaultHistoryMB = 64`）。
+body SHALL 落在日志目录旁的 `baselines/` 子目录，内存里只保留块指纹草图
+（4KB 对齐块的 64 位哈希，约为体积的 0.2%）。`Pick` 的临时分配 SHALL 只与
+**本次请求体积**成正比，不得随历史体积增长。
+
+落地证据：`internal/basefind/finder.go`（`New(dir, budgetMB)` / `Remember` /
+`PickWithReuse` / `scanReuse`）、`internal/relayclient/runner.go`
+（基线目录 = `filepath.Dir(LogPath)/baselines`）。
+基准（1MB × 35 条历史）：`BenchmarkPickMiss` 改造前 37 MB/op、11.9 ms/op，
+改造后 16 KB/op、0.64 ms/op。
 
 #### Scenario: 高并发交错不挤出可用基线
 
 - **WHEN** 多 Agent 并发交错发请求，相邻同簇请求间隔达 21 条
 - **THEN** 64 MB 预算仍能容纳（约 35 条 1.8 MB 请求），基线不被条数限制误淘汰
 
-### Requirement: 按体积自适应 zstd level
+#### Scenario: 历史不占客户端堆
 
-编码 level SHALL 按请求体体积自适应：≤ 2 MB 用 19，≤ 8 MB 用 12，> 8 MB 用 9。
+- **WHEN** 连续记住 16 条 2 MB 请求（历史占 32 MB）
+- **THEN** Go 堆增长 < 4 MB，`Bytes()` 报的是磁盘占用（回归护栏
+  `TestDiskBackedDoesNotRetainBodies`）
+
+#### Scenario: 落盘不可用时退化而不是崩溃
+
+- **WHEN** `baselines/` 无法创建（父路径是文件、磁盘只读）
+- **THEN** `Err()` 返回原因，Finder 退回 body 驻留内存，Pick/Remember 语义不变
+
+### Requirement: 按路径与体积自适应 zstd level
+
+无基线的全量压缩 SHALL 按体积选 level：≤ 2 MB 用 19，≤ 8 MB 用 12，> 8 MB 用 9。
 不得对大文档无脑用 19——实测 41 MB 文档用 19 需 34.5 s / 328 MB RSS。
 
-落地证据：`internal/codec/dcz.go:110`（`PickLevel`），调用点在
-`internal/relayclient/runner.go` 的 `ServeHTTP`（delta 路径与无基线路径两处）。
+带基线的增量压缩 SHALL 用 `PickDeltaLevel`（≤ 8 MB 用 9，> 8 MB 用 6）：
+增量里绝大多数字节由字典直接命中（copy 指令，与 level 无关），level 只影响
+未命中的新增部分。实测 1.8 MB 请求：L19 载荷 332 B / 编码器峰值堆 84 MB，
+L9 载荷 339 B / 24 MB；klauspost 的 best 档（L10+）按窗口级建表。
+
+落地证据：`internal/codec/dcz.go`（`PickLevel` / `PickDeltaLevel`），调用点在
+`internal/relayclient/runner.go` 的 `ServeHTTP`。
 
 #### Scenario: 大文档自动降级
 

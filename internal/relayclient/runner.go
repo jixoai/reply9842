@@ -121,7 +121,7 @@ type Config struct {
 	Transport  string        // auto | quic | tcp
 	Insecure   bool          // 跳过服务端证书校验（自签观察期）
 	MinDelta   int           // 小于此字节数的请求体不做 delta
-	HistoryMB  int64         // 基线历史总字节预算（MB）
+	HistoryMB  int64         // 基线历史总字节预算（MB，落盘占用）
 	CaptureDir string        // 采样目录，留空不采
 	CaptureN   int           // 最多采样多少条
 	MaxResume  int           // 断线后最大续传重试次数（0=不续传）
@@ -537,7 +537,9 @@ func (r *Runner) Start() error {
 	pools := transport.BuildPools(specs, 0)
 	picker := route.NewPicker(c.Routes.Enabled())
 
-	finder := basefind.New(c.HistoryMB)
+	// 基线 body 落盘，堆上只留块指纹：日志目录旁建 baselines/，
+	// 与 -log 同生命周期（测试用临时目录时也自动隔离）。
+	finder := basefind.New(filepath.Join(filepath.Dir(c.LogPath), "baselines"), c.HistoryMB)
 	h := &handler{
 		cfg: c, pools: pools, picker: picker, finder: finder, col: col, logger: logger,
 		// 续传路径需要一个"当前线路"的 Dialer（走池之外的直连）。
@@ -582,7 +584,7 @@ func (r *Runner) Start() error {
 			}
 		}
 		logger.Printf("  delta 门槛  >=%d 字节（块复用率>=50%%）", c.MinDelta)
-		logger.Printf("  基线历史    %d MB", c.HistoryMB)
+		logger.Printf("  基线历史    %d MB（落盘 %s）", c.HistoryMB, filepath.Join(filepath.Dir(c.LogPath), "baselines"))
 		logger.Printf("  日志        %s", c.LogPath)
 	}
 
@@ -728,8 +730,13 @@ func (r *Runner) SetStatsSettings(retain, window time.Duration) error {
 func (r *Runner) Close() error {
 	r.mu.Lock()
 	col := r.col
-	r.col = nil
+	finder := r.finder
+	r.col, r.finder = nil, nil
 	r.mu.Unlock()
+	// 基线落盘目录随进程回收：历史本来就是进程内状态，下次启动会重建。
+	if finder != nil {
+		finder.Close()
+	}
 	if col != nil {
 		return col.Close()
 	}
@@ -1071,7 +1078,9 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		// 大请求：尝试 delta
 		bh, bb := h.finder.Pick(body)
 		if !bh.IsZero() {
-			lvl := codec.PickLevel(len(body))
+			// 增量路径用更省内存的档位：字典命中部分与 level 无关，
+			// 详见 codec.PickDeltaLevel 的实测表。
+			lvl := codec.PickDeltaLevel(len(body))
 			var (
 				z    []byte
 				derr error

@@ -19,7 +19,7 @@ import (
 // 算出 100% 命中，若按「命中 = 4 KB」估，会把 1.5 MB 的请求当成小请求。
 // 正确的估计必须反映「那 1.4 MB 仍要传」。
 func TestEstimateWireSmallBaseLargeAddition(t *testing.T) {
-	f := basefind.New(64)
+	f := basefind.New(t.TempDir(), 64)
 
 	// 基线：64 KB
 	base := bytes.Repeat([]byte("abcdefg"), 64*1024/7+1)[:64*1024]
@@ -43,7 +43,7 @@ func TestEstimateWireSmallBaseLargeAddition(t *testing.T) {
 
 // 完整命中（新请求就是基线的微改）：应估成很小的值（几百字节量级）
 func TestEstimateWireFullHit(t *testing.T) {
-	f := basefind.New(64)
+	f := basefind.New(t.TempDir(), 64)
 	base := bytes.Repeat([]byte("abcdefg"), 1024*1024/7+1)[:1024*1024]
 	f.Remember(base)
 
@@ -62,7 +62,7 @@ func TestEstimateWireFullHit(t *testing.T) {
 
 // 无基线的大请求：按 0.2 经验比估
 func TestEstimateWireNoBase(t *testing.T) {
-	f := basefind.New(1) // 极小预算，不 Remember 任何东西
+	f := basefind.New(t.TempDir(), 1) // 极小预算，不 Remember 任何东西
 	body := bytes.Repeat([]byte("N"), 500*1024)
 	est := estimateWireBytes(f, body, 16<<10)
 	if est < 64<<10 || est > int64(len(body)) {
@@ -76,7 +76,7 @@ func TestEstimateWireNoBase(t *testing.T) {
 
 // 小请求（低于 minDelta）：直接按明文估，不做 delta
 func TestEstimateWireSmallRequest(t *testing.T) {
-	f := basefind.New(64)
+	f := basefind.New(t.TempDir(), 64)
 	f.Remember(bytes.Repeat([]byte("x"), 1024*1024))
 	body := bytes.Repeat([]byte("y"), 8*1024) // 8KB < 16KB minDelta
 	est := estimateWireBytes(f, body, 16<<10)
