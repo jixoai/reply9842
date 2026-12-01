@@ -15,6 +15,8 @@ import (
 	"net/http"
 	"sync/atomic"
 	"testing"
+
+	"github.com/jixoai/reply9842/internal/meta"
 )
 
 func TestRetryAfterUpstreamErrorHitsUpstreamAgain(t *testing.T) {
@@ -84,5 +86,39 @@ func TestCompletedSuccessStillReused(t *testing.T) {
 	}
 	if n := atomic.LoadInt32(&calls); n != 1 {
 		t.Fatalf("相同请求应只打一次上游，实际 %d 次", n)
+	}
+}
+
+// 旧客户端不带 IdemKey 时，服务端派生的键必须做到「同请求同键、异请求异键」。
+// 修复前一律退化成全零键：所有旧客户端请求共享一条幂等记录，后到的请求
+// 会直接拿到第一个请求的响应（串台）。
+func TestDerivedIdemKeyIsolatesRequests(t *testing.T) {
+	mk := func(path string, hdr http.Header, body string) [32]byte {
+		h := &meta.RequestHead{Method: http.MethodPost, Path: path}
+		return derivedIdemKey(h, meta.EncodeHeaders(hdr), []byte(body))
+	}
+	auth := func(v string) http.Header {
+		if v == "" {
+			return http.Header{}
+		}
+		return http.Header{"Authorization": []string{v}}
+	}
+
+	base := mk("/v1/messages", auth("Bearer a"), `{"q":1}`)
+	if base == ([32]byte{}) {
+		t.Fatal("派生键不能是全零")
+	}
+	again := mk("/v1/messages", auth("Bearer a"), `{"q":1}`)
+	if base != again {
+		t.Fatal("同请求必须得到同一个键（重试要去重）")
+	}
+	if other := mk("/v1/messages", auth("Bearer a"), `{"q":2}`); other == base {
+		t.Fatal("不同请求体不能共享键（会互相重放响应）")
+	}
+	if other := mk("/v1/messages?beta=1", auth("Bearer a"), `{"q":1}`); other == base {
+		t.Fatal("不同 query 不能共享键")
+	}
+	if other := mk("/v1/messages", auth("Bearer b"), `{"q":1}`); other == base {
+		t.Fatal("不同调用方（Authorization）不能共享键")
 	}
 }

@@ -81,7 +81,8 @@ openai-beta、accept），忽略 authorization（已由 callerKeyId 表达）、
 落地证据：`internal/idem/key.go:31`（`Key`）、`internal/idem/key.go:74`
 （`CallerKeyID`，取 Authorization 或 X-Api-Key 的短哈希前缀，无凭据时返回 `anon`）、
 `internal/relayclient/runner.go:577`（客户端计算键）、
-`cmd/server/main.go:278` 附近（服务端使用 reqHead 里的键）。
+`cmd/server/main.go:411` 附近（服务端使用 reqHead 里的键；键为零值时
+`cmd/server/main.go:999` 的 `derivedIdemKey` 按内容派生，绝不退化为全零键）。
 
 #### Scenario: 同内容同键
 
@@ -92,6 +93,13 @@ openai-beta、accept），忽略 authorization（已由 callerKeyId 表达）、
 
 - **WHEN** 两个不同 API key 的调用者发出字节完全相同的请求
 - **THEN** 幂等键不同，绝不互相命中对方缓存
+
+#### Scenario: 旧客户端不提供幂等键
+
+- **WHEN** 请求帧的 IdemKey 为零值（不支持幂等键的旧客户端）
+- **THEN** 服务端按 `method || path || Authorization || body` 派生内容键：
+  同请求同键、异请求异键；不得使用全零键（全零键会让所有旧客户端请求
+  共享同一条幂等记录并互相重放响应）
 
 ### Requirement: 续传游标以「已写给下游的字节」为准
 

@@ -15,6 +15,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -409,15 +410,17 @@ func (s *server) serveOne(a transport.Accept) (keepAlive bool, err error) {
 	}
 
 	// ---- 幂等键 ----
-	key := reqHead.IdemKey
-	if key.IsZero() {
-		// 客户端未提供（旧客户端）：服务端按内容派生，需补齐 Authorization 上下文
-		key = meta.Hash{}
-		log.Printf("warn: request without IdemKey, falling back to path-only key")
-	}
-
 	var keyArr [32]byte
-	copy(keyArr[:], key[:])
+	if reqHead.IdemKey.IsZero() {
+		// 旧客户端不提供幂等键。绝不能退化成全零键：那会让所有旧客户端的
+		// 请求共享同一条幂等记录，后到的请求直接拿到先到请求的响应。
+		// 按「方法 + 路径 + 认证头 + 请求体」派生内容键：同请求同键（可去重），
+		// 异请求异键（不串台）。
+		keyArr = derivedIdemKey(reqHead, hdrRaw, body)
+		log.Printf("warn: request without IdemKey, derived content key=%x", keyArr[:4])
+	} else {
+		copy(keyArr[:], reqHead.IdemKey[:])
+	}
 
 	// ---- 取得 spool 条目 ----
 	entry, existing, err := s.spool.Acquire(keyArr)
@@ -984,5 +987,32 @@ func isHopByHop(k string) bool {
 func convertHash(h codec.Hash) meta.Hash {
 	var out meta.Hash
 	copy(out[:], h[:])
+	return out
+}
+
+// derivedIdemKey 为不提供幂等键的旧客户端派生内容键。
+//
+// 只包含决定响应内容的输入：方法、路径（含 query）、Authorization、请求体。
+// 同一次请求的重试得到同一个键（可幂等去重）；不同请求必然不同键，
+// 不会互相重放。Authorization 必须参与：同一路径下不同租户的同形请求
+// 响应可以不同。
+func derivedIdemKey(h *meta.RequestHead, hdrRaw, body []byte) [32]byte {
+	hh := sha256.New()
+	hh.Write([]byte(h.Method))
+	hh.Write([]byte{0})
+	hh.Write([]byte(h.Path))
+	hh.Write([]byte{0})
+	for k, vs := range meta.DecodeHeaders(hdrRaw) {
+		if !strings.EqualFold(k, "Authorization") {
+			continue
+		}
+		for _, v := range vs {
+			hh.Write([]byte(v))
+			hh.Write([]byte{0})
+		}
+	}
+	hh.Write(body)
+	var out [32]byte
+	copy(out[:], hh.Sum(nil))
 	return out
 }
