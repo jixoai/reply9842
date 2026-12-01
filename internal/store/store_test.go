@@ -161,8 +161,64 @@ func TestStartupCleansOwnFilesOnly(t *testing.T) {
 func TestEmptyBodySkipped(t *testing.T) {
 	s := New(t.TempDir(), 8<<20)
 	s.Put(nil)
+	s.Put(make([]byte, MinBodySize-1)) // 4KB 以下永远不会被选为基线
 	if s.Stats().Items != 0 {
-		t.Fatal("空 body 不应入库")
+		t.Fatal("空 body 与 <4KB 的 body 不应入库")
+	}
+	s.Put(make([]byte, MinBodySize)) // 恰好 4KB 应入库
+	if s.Stats().Items != 1 {
+		t.Fatal("4KB 应入库")
+	}
+}
+
+// TestUnwritableDirFallsBack 已存在但不可写的目录必须退化为内存模式。
+//
+// 回归背景（独立复核）：MkdirAll 对「已存在但只读」返回 nil，若不做写探针，
+// Err() 为 nil、日志显示磁盘模式，但每次 Put 都失败、每次 Get 都 miss——
+// delta 永久退化为全量重发，且没有任何对外信号。
+func TestUnwritableDirFallsBack(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root 不受目录权限限制")
+	}
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Chmod(dir, 0o700)
+	s := New(dir, 8<<20)
+	if s.Err() == nil {
+		t.Fatal("不可写目录必须报错（不能静默按磁盘模式运行）")
+	}
+	if s.Stats().Mode != "memory" {
+		t.Fatalf("应退化为内存模式: %+v", s.Stats())
+	}
+	b := bodyN('b', 64<<10)
+	h := s.Put(b)
+	if got, ok := s.Get(h); !ok || len(got) != len(b) {
+		t.Fatal("退化后缓存仍须可用")
+	}
+}
+
+// TestRuntimeWriteFailureDegrades 运行中目录被删：写失败必须降级并通知一次。
+func TestRuntimeWriteFailureDegrades(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "dicts")
+	s := New(dir, 8<<20)
+	var hooks int
+	s.SetErrorHook(func(error) { hooks++ })
+
+	if err := os.RemoveAll(dir); err != nil {
+		t.Fatal(err)
+	}
+	b := bodyN('c', 64<<10)
+	h := s.Put(b)
+	if s.Err() == nil || s.Stats().Mode != "memory" {
+		t.Fatalf("写失败后必须降级: %+v err=%v", s.Stats(), s.Err())
+	}
+	if hooks != 1 {
+		t.Fatalf("降级应通知一次，实际 %d", hooks)
+	}
+	if got, ok := s.Get(h); !ok || len(got) != len(b) {
+		t.Fatal("降级后缓存仍须可用")
 	}
 }
 
@@ -189,7 +245,9 @@ func TestDiskDoesNotRetainBodies(t *testing.T) {
 }
 
 func TestConcurrentPutGet(t *testing.T) {
-	s := New(t.TempDir(), 4<<20)
+	// 预算 1MB、每条 300KB：并发期间必然触发淘汰，才能覆盖「索引↔文件」
+	// 与「淘汰删除 vs 并发重插」这两条最危险的路径。
+	s := New(t.TempDir(), 1<<20)
 	bodies := make([][]byte, 8)
 	hashes := make([]codec.Hash, 8)
 	for i := range bodies {
@@ -214,10 +272,12 @@ func TestConcurrentPutGet(t *testing.T) {
 		}(g)
 	}
 	wg.Wait()
-	// 预算 4MB、每条 300KB：最终不超过预算，且文件数与索引一致
 	st := s.Stats()
-	if st.Bytes > 4<<20 {
+	if st.Bytes > 1<<20 {
 		t.Fatalf("超预算: %+v", st)
+	}
+	if st.Evictions == 0 {
+		t.Fatal("并发用例必须真的触发过淘汰")
 	}
 	ents, _ := os.ReadDir(s.dir)
 	if len(ents) != st.Items {

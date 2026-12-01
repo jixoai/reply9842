@@ -203,3 +203,73 @@ func TestHydrateConvergesBudget(t *testing.T) {
 		t.Fatalf("磁盘条目 %d 与内存表 %d 不一致", got, live)
 	}
 }
+
+// TestHydrateRespectsEntryCap 补水后条目数不得超过 IdemMaxEntries。
+//
+// 回归背景（2026-12-01）：幂等区有 10 万条时，光索引就吃掉 100MB+，
+// 而字节预算（2GB）约束不住条目数——很多很小的响应也能把索引撑爆。
+func TestHydrateRespectsEntryCap(t *testing.T) {
+	dir := t.TempDir()
+	m, err := New(Options{Dir: dir, TmpBudget: 1 << 20, IdemBudget: 8 << 20, IdemMaxEntries: 3})
+	if err != nil {
+		t.Fatal(err)
+	}
+	seedIdem(t, m, 10)
+	if got := m.idemLRU.Len(); got > 3 {
+		t.Fatalf("幂等区条目数 %d 超过上限 3", got)
+	}
+}
+
+// TestHydrateCapsEntriesAtStartup 装表阶段就必须按上限截断（不是先装满再淘汰）。
+func TestHydrateCapsEntriesAtStartup(t *testing.T) {
+	dir := t.TempDir()
+	m, err := New(Options{Dir: dir, TmpBudget: 1 << 20, IdemBudget: 8 << 20})
+	if err != nil {
+		t.Fatal(err)
+	}
+	seedIdem(t, m, 20)
+	m.Close()
+
+	// 重新开一个带上限的 Manager，模拟重启补水
+	m2, err := New(Options{Dir: dir, TmpBudget: 1 << 20, IdemBudget: 8 << 20, IdemMaxEntries: 5})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m2.Close()
+	n := m2.Hydrate(context.Background(), 100, 0)
+	if n > 5 {
+		t.Fatalf("补水 %d 条，超过上限 5", n)
+	}
+	if got := m2.idemLRU.Len(); got > 5 {
+		t.Fatalf("装表后 %d 条，超过上限 5", got)
+	}
+}
+
+// TestNewPrunesOverCapFiles 超过条数上限的旧文件在启动时删除（连同 sidecar），
+// 但不碰目录里的其它文件。
+func TestNewPrunesOverCapFiles(t *testing.T) {
+	dir := t.TempDir()
+	m, err := New(Options{Dir: dir, TmpBudget: 1 << 20, IdemBudget: 8 << 20})
+	if err != nil {
+		t.Fatal(err)
+	}
+	seedIdem(t, m, 12)
+	m.Close()
+
+	foreign := filepath.Join(dir, "idem", "keep.txt")
+	if err := os.WriteFile(foreign, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	m2, err := New(Options{Dir: dir, TmpBudget: 1 << 20, IdemBudget: 8 << 20, IdemMaxEntries: 4})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m2.Close()
+	if n := idemCount(t, dir); n > 4 {
+		t.Fatalf("启动剪枝后剩 %d 条，上限 4", n)
+	}
+	if _, err := os.Stat(foreign); err != nil {
+		t.Fatalf("外部文件被删: %v", err)
+	}
+}

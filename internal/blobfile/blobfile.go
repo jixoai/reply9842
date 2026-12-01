@@ -12,9 +12,11 @@ package blobfile
 
 import (
 	"encoding/hex"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 )
 
 const (
@@ -22,6 +24,10 @@ const (
 	Ext = ".bin"
 	// TmpExt 是写入中的临时文件后缀。
 	TmpExt = ".tmp"
+	// DigestLen 是内容摘要的固定长度（BLAKE3 / SHA-256 都是 32 字节）。
+	// 长度不符的文件名永远不会被 CleanOwn 识别，等于制造无法回收的泄漏，
+	// 所以写入前必须拦住。
+	DigestLen = 32
 )
 
 // Name 返回摘要对应的文件名。
@@ -34,31 +40,75 @@ func Path(dir string, digest []byte) string { return filepath.Join(dir, Name(dig
 //
 // 不 fsync：这些 blob 是**可重建的缓存**（服务端的字典、客户端的基线），
 // 掉电后宁可下次 delta miss 重发，也不值得为每次请求付一次 fsync 的延迟。
+//
+// 临时文件名带 pid + 纳秒后缀：同一 hash 的并发写入各自有独立的 tmp，
+// 不会互相截断（共用 <hash>.tmp 时，后写者会把先写者的文件截成半截，
+// rename 出来的 .bin 长度不符，并发 Get 会误判「缓存损坏」）。
 func Write(dir string, digest []byte, b []byte) error {
-	hex := hex.EncodeToString(digest)
-	tmp := filepath.Join(dir, hex+TmpExt)
+	if len(digest) != DigestLen {
+		return fmt.Errorf("blobfile: digest must be %d bytes, got %d", DigestLen, len(digest))
+	}
+	hexs := hex.EncodeToString(digest)
+	tmp := filepath.Join(dir, fmt.Sprintf("%s.%d.%d%s", hexs, os.Getpid(), time.Now().UnixNano(), TmpExt))
 	if err := os.WriteFile(tmp, b, 0o600); err != nil {
 		_ = os.Remove(tmp)
 		return err
 	}
-	if err := os.Rename(tmp, filepath.Join(dir, hex+Ext)); err != nil {
+	if err := os.Rename(tmp, filepath.Join(dir, hexs+Ext)); err != nil {
 		_ = os.Remove(tmp)
 		return err
 	}
 	return nil
 }
 
-// IsOwnName 判断文件名是否由本包产生：64 个小写十六进制字符 + .bin/.tmp。
-func IsOwnName(name string) bool {
-	base, ok := strings.CutSuffix(name, Ext)
-	if !ok {
-		base, ok = strings.CutSuffix(name, TmpExt)
+// Read 读取 blob 并校验长度。
+//
+// 长度不符（截断、被替换）必须由调用方当成「这份 blob 不可用」处理——
+// 绝不把半截内容当字典/基线去解码。内容完整性由使用方的哈希校验负责
+// （zstd 字典哈希 / codec.Hash），这里只做廉价的前置过滤。
+func Read(dir string, digest []byte, wantSize int) ([]byte, error) {
+	if len(digest) != DigestLen {
+		return nil, fmt.Errorf("blobfile: digest must be %d bytes, got %d", DigestLen, len(digest))
 	}
-	if !ok || len(base) != 64 {
+	return ReadFile(Path(dir, digest), wantSize)
+}
+
+// ReadFile 读一个已知路径的 blob 并校验长度。
+func ReadFile(path string, wantSize int) ([]byte, error) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	if len(b) != wantSize {
+		return nil, fmt.Errorf("blobfile: %s: size %d != %d", filepath.Base(path), len(b), wantSize)
+	}
+	return b, nil
+}
+
+// IsOwnName 判断文件名是否由本包产生。
+//
+// 两种形态：<64 位小写 hex>.bin 与 <64 位小写 hex>[.<唯一后缀>].tmp。
+// 后缀只允许出现在 .tmp 上（写入中的临时文件），.bin 必须是纯摘要。
+func IsOwnName(name string) bool {
+	if base, ok := strings.CutSuffix(name, Ext); ok {
+		return isHex64(base)
+	}
+	base, ok := strings.CutSuffix(name, TmpExt)
+	if !ok {
 		return false
 	}
-	for i := 0; i < len(base); i++ {
-		c := base[i]
+	if i := strings.IndexByte(base, '.'); i >= 0 {
+		base = base[:i]
+	}
+	return isHex64(base)
+}
+
+func isHex64(s string) bool {
+	if len(s) != 64 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
 		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
 			return false
 		}

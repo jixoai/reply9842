@@ -14,7 +14,7 @@
 `-listen`(0.0.0.0:28443) `-upstream`(http://127.0.0.1:3425)
 `-uphost`(magpie.aiweb.xin) `-cert`/`-key`(必填) `-cache-mb`(256)
 `-spool-dir`(/var/lib/reply9842/spool) `-store-dir`(<spool-dir>/dicts)
-`-tmp-mb`(512) `-idem-mb`(2048)
+`-tmp-mb`(512) `-idem-mb`(512) `-idem-max`(8000)
 `-upstream-timeout`(10m) `-log` `-stats` `-health-addr`(空) `-health-probe`(false)
 `-dcz2`(true) `-proxy-protocol`(false)。
 

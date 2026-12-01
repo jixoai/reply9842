@@ -913,9 +913,10 @@ func (e *Entry) Close() error {
 
 // Manager 管理双区域与预算
 type Manager struct {
-	dir        string
-	tmpBudget  int64
-	idemBudget int64
+	dir            string
+	tmpBudget      int64
+	idemBudget     int64
+	idemMaxEntries int
 
 	mu      sync.Mutex
 	entries map[[32]byte]*Entry
@@ -930,6 +931,14 @@ type Options struct {
 	Dir        string // 根目录，内部建 tmp/ 与 idem/
 	TmpBudget  int64  // 活跃区字节上限
 	IdemBudget int64  // 幂等区字节上限
+
+	// IdemMaxEntries 幂等区条目数上限（0=不限）。
+	//
+	// 为什么需要它（2026-12-01 owner：服务端峰值内存 ≤200MB）：幂等区的每条
+	// 索引（Entry + LRU 元素 + 响应头）约 1KB，磁盘预算 2GB 能装下 10 万条以上，
+	// 光索引就吃掉 100MB+——字节预算约束不住条目数。按条数封顶后，
+	// 「很多很小的响应」这种形态也不会把索引撑爆。
+	IdemMaxEntries int
 }
 
 // New 创建 Manager
@@ -943,6 +952,12 @@ func New(opt Options) (*Manager, error) {
 	if opt.IdemBudget <= 0 {
 		opt.IdemBudget = 2 << 30
 	}
+	if opt.IdemMaxEntries > 0 {
+		// 超出条目上限的旧文件永远进不了索引，也就不可能被字节预算淘汰；
+		// 不在这里删掉，它们会永久占着磁盘（实测 20 万文件 / 2.7GB）。
+		// 此时还没开始服务，删除没有并发风险。
+		pruneIdemTo(filepath.Join(opt.Dir, "idem"), opt.IdemMaxEntries)
+	}
 	for _, sub := range []string{"tmp", "idem"} {
 		if err := os.MkdirAll(filepath.Join(opt.Dir, sub), 0o700); err != nil {
 			return nil, fmt.Errorf("spool: mkdir: %w", err)
@@ -950,8 +965,9 @@ func New(opt Options) (*Manager, error) {
 	}
 	m := &Manager{
 		dir: opt.Dir, tmpBudget: opt.TmpBudget, idemBudget: opt.IdemBudget,
-		entries: make(map[[32]byte]*Entry),
-		tmpLRU:  list.New(), idemLRU: list.New(),
+		idemMaxEntries: opt.IdemMaxEntries,
+		entries:        make(map[[32]byte]*Entry),
+		tmpLRU:         list.New(), idemLRU: list.New(),
 	}
 	// 启动阶段不碰幂等区（2026-11-16 重写）。
 	//
@@ -994,55 +1010,126 @@ func (m *Manager) resetTmp() {
 //
 // 不 open 数据文件：Entry.file 保持 nil，第一次真正读时才打开。旧实现为
 // 每条 open 一个 fd（28k 条目 = 28,503 个常驻句柄，还会撞 ulimit）。
+// pruneIdemTo 只保留幂等区最新的 max 条（按 mtime），其余连同 sidecar 一起删。
+//
+// 前提：调用时还没有开始服务（spool.New 早于监听），所以不会与请求并发。
+func pruneIdemTo(dir string, max int) {
+	type file struct {
+		mod  time.Time
+		name string
+	}
+	files := make([]file, 0, 4096)
+	f, err := os.Open(dir)
+	if err != nil {
+		return
+	}
+	for {
+		des, derr := f.ReadDir(4096)
+		for _, de := range des {
+			if de.IsDir() || filepath.Ext(de.Name()) != ".dat" {
+				continue
+			}
+			if info, ierr := de.Info(); ierr == nil {
+				files = append(files, file{mod: info.ModTime(), name: de.Name()})
+			}
+		}
+		if derr != nil || len(des) == 0 {
+			break
+		}
+	}
+	f.Close()
+	if len(files) <= max {
+		return
+	}
+	sort.Slice(files, func(i, j int) bool { return files[i].mod.After(files[j].mod) })
+	for _, old := range files[max:] {
+		p := filepath.Join(dir, old.name)
+		_ = os.Remove(p)
+		_ = os.Remove(strings.TrimSuffix(p, ".dat") + ".meta")
+	}
+}
+
 func (m *Manager) Hydrate(ctx context.Context, batch int, pause time.Duration) int {
 	if batch <= 0 {
 		batch = 200
 	}
-	des, err := os.ReadDir(filepath.Join(m.dir, "idem"))
+	dir := filepath.Join(m.dir, "idem")
+
+	// 上限先把「最多装多少条」定下来：装表阶段就要截断。
+	//
+	// 为什么不能只靠 evictLocked（2026-12-01 实测）：装表 103,379 条时索引
+	// 常驻 100MB+，随后的淘汰只是把条目删掉——峰值已经付过了。
+	limit := m.idemMaxEntries
+
+	type cand struct {
+		mod  time.Time
+		name string
+	}
+	cands := make([]cand, 0, 4096)
+
+	// 分块读目录：os.ReadDir 一次读 20 万个 dirent 会占 ~27MB 堆。
+	f, err := os.Open(dir)
 	if err != nil {
 		return 0
 	}
-
-	type cand struct {
-		e   *Entry
-		mod time.Time
-	}
-	cands := make([]cand, 0, len(des))
-	for i, de := range des {
+	for {
+		des, derr := f.ReadDir(4096)
+		for _, de := range des {
+			if de.IsDir() || filepath.Ext(de.Name()) != ".dat" {
+				continue
+			}
+			if info, ierr := de.Info(); ierr == nil {
+				cands = append(cands, cand{mod: info.ModTime(), name: de.Name()})
+			}
+		}
+		if derr != nil || len(des) == 0 {
+			break
+		}
 		if ctx.Err() != nil {
-			return len(cands)
+			break
 		}
-		if de.IsDir() || filepath.Ext(de.Name()) != ".dat" {
-			continue
+	}
+	f.Close()
+
+	// 按 mtime 从新到旧：LRU 尾部就是最久没被访问的，预算收敛先淘汰它们。
+	sort.Slice(cands, func(i, j int) bool { return cands[i].mod.After(cands[j].mod) })
+	// 只水合最新的 limit 条；更旧的留在磁盘（下次启动同样排在后面，
+	// 除非期间被访问过——那时它们的 mtime 会更新）。
+	if limit > 0 && len(cands) > limit {
+		cands = cands[:limit]
+	}
+
+	loaded := make([]*Entry, 0, len(cands))
+	for i, c := range cands {
+		if ctx.Err() != nil {
+			break
 		}
-		if e, ok := m.hydrateOne(de.Name()); ok {
-			cands = append(cands, cand{e: e, mod: e.lastAccess})
+		if e, ok := m.hydrateOne(c.name); ok {
+			loaded = append(loaded, e)
 		}
 		if pause > 0 && (i+1)%batch == 0 {
 			select {
 			case <-ctx.Done():
-				return len(cands)
+				return len(loaded)
 			case <-time.After(pause):
 			}
 		}
 	}
 
-	// 按 mtime 从新到旧装表：LRU 尾部就是最久没被访问的，预算收敛先淘汰它们。
-	sort.Slice(cands, func(i, j int) bool { return cands[i].mod.After(cands[j].mod) })
 	m.mu.Lock()
-	for _, c := range cands {
+	for _, e := range loaded {
 		if m.closed {
 			break
 		}
-		if _, ok := m.entries[c.e.Key]; ok {
+		if _, ok := m.entries[e.Key]; ok {
 			continue // 补水期间请求路径已水合（或新建了同名 tmp），不覆盖
 		}
-		m.entries[c.e.Key] = c.e
-		c.e.elem = m.idemLRU.PushFront(c.e)
+		m.entries[e.Key] = e
+		e.elem = m.idemLRU.PushFront(e)
 	}
 	m.evictLocked()
 	m.mu.Unlock()
-	return len(cands)
+	return len(loaded)
 }
 
 // hydrateOne 读一条 sidecar + stat 数据文件，构造「未打开 fd」的条目。
@@ -1455,7 +1542,16 @@ func (m *Manager) evictLocked() {
 			break // 防御：淘汰没能释放字节，避免死循环
 		}
 	}
-	// idem 区：LRU 淘汰
+	// idem 区：先按条数封顶（O(1)，不遍历）、再按字节预算 LRU 淘汰。
+	if m.idemMaxEntries > 0 {
+		for m.idemLRU.Len() > m.idemMaxEntries {
+			el := m.idemLRU.Back()
+			if el == nil {
+				break
+			}
+			m.removeLocked(el.Value.(*Entry))
+		}
+	}
 	for {
 		cur := m.regionBytesLocked(true)
 		if cur <= m.idemBudget {

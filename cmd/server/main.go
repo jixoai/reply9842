@@ -52,6 +52,7 @@ type cfg struct {
 	storeDir       string // 字典落盘目录；空=默认 <spool-dir>/dicts
 	tmpMB          int64
 	idemMB         int64
+	idemMax        int
 	upstreamTimout time.Duration
 	healthAddr     string
 	pprof          bool
@@ -88,7 +89,8 @@ func main() {
 	flag.StringVar(&c.spoolDir, "spool-dir", "/var/lib/reply9842/spool", "流式 spool 根目录")
 	flag.StringVar(&c.storeDir, "store-dir", "", "字典落盘目录（默认 <spool-dir>/dicts）")
 	flag.Int64Var(&c.tmpMB, "tmp-mb", 512, "活跃区字节预算（MB）")
-	flag.Int64Var(&c.idemMB, "idem-mb", 2048, "幂等区字节预算（MB）")
+	flag.Int64Var(&c.idemMB, "idem-mb", 512, "幂等区字节预算（MB）")
+	flag.IntVar(&c.idemMax, "idem-max", 8000, "幂等区条目数上限（0=不限；每条索引约 1KB，直接决定常驻内存）")
 	flag.DurationVar(&c.upstreamTimout, "upstream-timeout", 10*time.Minute, "上游请求超时")
 	flag.BoolVar(&c.healthProbe, "health-probe", false,
 		"探针模式：GET 自己的 /healthz，成功 exit 0、失败 exit 1。"+
@@ -168,6 +170,7 @@ func main() {
 
 	sp, err := spool.New(spool.Options{
 		Dir: c.spoolDir, TmpBudget: c.tmpMB << 20, IdemBudget: c.idemMB << 20,
+		IdemMaxEntries: c.idemMax,
 	})
 	if err != nil {
 		log.Fatalf("spool: %v", err)
@@ -180,6 +183,9 @@ func main() {
 		c.storeDir = filepath.Join(c.spoolDir, "dicts")
 	}
 	dicts := store.New(c.storeDir, c.cacheMB<<20)
+	dicts.SetErrorHook(func(err error) {
+		log.Printf("字典落盘失败（%v）；已退化为内存模式，后续 delta 命中率可能下降", err)
+	})
 	defer dicts.Close()
 
 	log.Printf("relay-server 启动")
@@ -203,7 +209,7 @@ func main() {
 	} else {
 		log.Printf("  编码协商    dcz2 关（-dcz2=false：只 accept reply9842/1，行为与 v0.3.10 一致）")
 	}
-	log.Printf("  spool       %s（tmp %dMB / idem %dMB）", c.spoolDir, c.tmpMB, c.idemMB)
+	log.Printf("  spool       %s（tmp %dMB / idem %dMB / ≤%d 条）", c.spoolDir, c.tmpMB, c.idemMB, c.idemMax)
 	log.Printf("  上游超时    %s（不随客户端断开取消）", c.upstreamTimout)
 	log.Printf("  日志        %s", c.logPath)
 

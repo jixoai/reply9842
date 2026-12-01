@@ -25,6 +25,13 @@ import (
 	"github.com/jixoai/reply9842/internal/codec"
 )
 
+// MinBodySize 小于这个体积的 body 不入库。
+//
+// 客户端 basefind 至少要一个 4KB 块才可能把它选为基线，所以更小的 body
+// 永远不会被引用；落盘只会把它变成 4KB 文件块，海量小请求（探针/OPTIONS）
+// 会把 -cache-mb 的预算换成几万个 inode。
+const MinBodySize = 4096
+
 // Store 内容寻址字节上限 LRU
 type Store struct {
 	mu      sync.Mutex
@@ -34,7 +41,9 @@ type Store struct {
 	items   map[codec.Hash]*list.Element
 	lru     *list.List // front = 最近使用
 
-	dirErr error // 落盘不可用的原因（仅供启动日志）
+	dirErr error       // 落盘不可用的原因（nil=正常）
+	onErr  func(error) // 运行期降级回调（可选，服务端接日志）
+	gen    uint64      // 条目代号：失效删除时用它区分「同一 hash 的新旧两代」
 
 	// 统计
 	hits, misses, evictions, evictedBytes, writeErrors int64
@@ -47,6 +56,7 @@ type Store struct {
 type entry struct {
 	hash codec.Hash
 	size int
+	gen  uint64 // 创建时的代号；失效路径只允许删自己看到的那一代
 	path string
 	body []byte
 }
@@ -72,12 +82,50 @@ func New(dir string, maxByte int64) *Store {
 		s.dirErr = err
 		return s
 	}
+	// MkdirAll 对「已存在但只读/无权限」的目录返回 nil，必须真实写一次才能
+	// 判断可用性。不探测的后果：Err()=nil、日志显示磁盘模式，但每次 Put 都
+	// 失败、每次 Get 都 miss——缓存永久失效且没有任何对外信号。
+	if err := probeWritable(dir); err != nil {
+		s.dirErr = err
+		return s
+	}
 	blobfile.CleanOwn(dir)
 	s.dir = dir
 	return s
 }
 
-// Err 返回落盘不可用的原因（nil 表示正常或调用方本来就用内存模式）。
+// probeWritable 用一次临时文件创建/删除判断目录是否可写。
+func probeWritable(dir string) error {
+	f, err := os.CreateTemp(dir, ".probe-*")
+	if err != nil {
+		return err
+	}
+	name := f.Name()
+	if _, err := f.Write([]byte("x")); err != nil {
+		f.Close()
+		_ = os.Remove(name)
+		return err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(name)
+		return err
+	}
+	return os.Remove(name)
+}
+
+// SetErrorHook 注册运行期降级回调（最多触发一次）。
+//
+// 典型用法：服务端接 log.Printf。没有它的话，「磁盘在运行中坏掉」会退化成
+// 一场静悄悄的降级——store 自己知道，但没人看得到。New 阶段的失败由调用方
+// 检查 Err() 处理（启动日志），不会经过这里。
+func (s *Store) SetErrorHook(fn func(error)) {
+	s.mu.Lock()
+	s.onErr = fn
+	s.mu.Unlock()
+}
+
+// Err 返回落盘不可用的原因（nil 表示磁盘模式正常）。调用方显式选择内存
+// 模式（dir 为空）时也返回 nil——那是设计选择，不是故障。
 func (s *Store) Err() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -90,8 +138,8 @@ func (s *Store) Err() error {
 // 服务端是并发热路径，锁内做 I/O 会把所有请求串成一条。
 func (s *Store) Put(body []byte) codec.Hash {
 	h := codec.Sum(body)
-	if len(body) == 0 {
-		// 空字典无意义（解码端必然报错），落盘还会产生 0 字节文件
+	if len(body) < MinBodySize {
+		// 空 body 与 <4KB 的 body 都不会被客户端选为基线（见 MinBodySize）
 		return h
 	}
 
@@ -104,16 +152,17 @@ func (s *Store) Put(body []byte) codec.Hash {
 	dir := s.dir
 	s.mu.Unlock()
 
+	path := ""
 	if dir != "" {
 		if err := blobfile.Write(dir, h[:], body); err != nil {
-			s.mu.Lock()
-			s.writeErrors++
-			s.mu.Unlock()
-			return h
+			// 运行期落盘失败（ENOSPC/EPERM/目录被删）：真正降级到内存模式，
+			// 而不是继续「假装有磁盘」。缓存必须可用——它是 delta 的命脉。
+			s.degrade(err)
+		} else {
+			path = blobfile.Path(dir, h[:])
 		}
 	}
 
-	var evicted []string
 	s.mu.Lock()
 	// 写盘期间别人可能已经插入同一内容（同 key 并发是常态）
 	if el, ok := s.items[h]; ok {
@@ -122,16 +171,20 @@ func (s *Store) Put(body []byte) codec.Hash {
 		return h
 	}
 	e := &entry{hash: h, size: len(body)}
-	if dir != "" {
-		e.path = blobfile.Path(dir, h[:])
+	if path != "" {
+		e.path = path
 	} else {
-		// 内存模式：复制一份，避免别名调用方的缓冲区（旧行为）
+		// 内存模式：复制一份，避免别名调用方的缓冲区
 		e.body = append([]byte(nil), body...)
 	}
+	s.gen++
+	e.gen = s.gen
 	s.items[h] = s.lru.PushFront(e)
 	s.curByte += int64(e.size)
 
-	// 字节预算淘汰：从尾部（最久未用）丢
+	// 字节预算淘汰：从尾部（最久未用）丢。unlink 必须在锁内：
+	// 放到锁外时，另一个 Put(h) 可能已经重插同路径的新文件，延迟删除
+	// 会把它带走（unlink 只是元数据操作，真正的开销是上面的 body 写盘）。
 	for s.curByte > s.maxByte && s.lru.Len() > 1 {
 		back := s.lru.Back()
 		be := back.Value.(*entry)
@@ -141,23 +194,36 @@ func (s *Store) Put(body []byte) codec.Hash {
 		s.evictions++
 		s.evictedBytes += int64(be.size)
 		if be.path != "" {
-			evicted = append(evicted, be.path)
+			_ = os.Remove(be.path)
 		}
 	}
 	s.mu.Unlock()
-
-	// 删文件同样在锁外
-	for _, p := range evicted {
-		_ = os.Remove(p)
-	}
 	return h
 }
 
-// Get 按哈希取 body。返回的切片由调用方独占（磁盘模式每次都是新读的缓冲）。
+// degrade 把 store 切换到内存模式并记录原因（只通知一次）。
+func (s *Store) degrade(err error) {
+	if err == nil {
+		return
+	}
+	s.mu.Lock()
+	first := s.dirErr == nil
+	s.dirErr = err
+	s.dir = ""
+	s.writeErrors++
+	hook := s.onErr
+	s.mu.Unlock()
+	if first && hook != nil {
+		hook(err)
+	}
+}
+
+// Get 按哈希取 body。返回的切片**调用方不得修改**（内存模式下它就是内部
+// 缓冲区；磁盘模式下每次是新读的，但不要依赖这个差异）。
 //
 // 读文件在锁外；文件读不到或长度不符（被并发淘汰/损坏）时，把条目从索引里
 // 摘掉并当成 miss——宁可让客户端重发一次全量，也不能拿半截字典去解出
-// 「能解码但内容错」的明文。
+// 「能解码但内容错」的明文。内容完整性最终由解码端的字典哈希复核兜底。
 func (s *Store) Get(h codec.Hash) ([]byte, bool) {
 	s.mu.Lock()
 	el, ok := s.items[h]
@@ -168,7 +234,7 @@ func (s *Store) Get(h codec.Hash) ([]byte, bool) {
 	}
 	s.lru.MoveToFront(el)
 	e := el.Value.(*entry)
-	body, path, size := e.body, e.path, e.size
+	body, path, size, gen := e.body, e.path, e.size, e.gen
 	s.mu.Unlock()
 
 	if body != nil {
@@ -178,9 +244,9 @@ func (s *Store) Get(h codec.Hash) ([]byte, bool) {
 		return body, true
 	}
 
-	b, err := os.ReadFile(path)
-	if err != nil || len(b) != size {
-		s.invalidate(h, path)
+	b, err := blobfile.ReadFile(path, size)
+	if err != nil {
+		s.invalidate(h, gen)
 		s.mu.Lock()
 		s.misses++
 		s.mu.Unlock()
@@ -192,18 +258,28 @@ func (s *Store) Get(h codec.Hash) ([]byte, bool) {
 	return b, true
 }
 
-// invalidate 摘掉一个已失效的条目（只摘自己看到的那一代路径）。
-func (s *Store) invalidate(h codec.Hash, path string) {
+// invalidate 摘掉一个已失效的条目。
+//
+// 必须按代号匹配：同一个 hash 的新旧两代路径完全相同，只比路径会把并发
+// 重插的新条目连同它刚写好的文件一起删掉。unlink 放在锁内，保证「摘索引」
+// 与「删文件」原子——否则延迟删除会带走新条目。
+func (s *Store) invalidate(h codec.Hash, gen uint64) {
 	s.mu.Lock()
-	if el, ok := s.items[h]; ok {
-		if e := el.Value.(*entry); e.path == path {
-			s.lru.Remove(el)
-			delete(s.items, h)
-			s.curByte -= int64(e.size)
-		}
+	defer s.mu.Unlock()
+	el, ok := s.items[h]
+	if !ok {
+		return
 	}
-	s.mu.Unlock()
-	_ = os.Remove(path)
+	e := el.Value.(*entry)
+	if e.gen != gen {
+		return
+	}
+	s.lru.Remove(el)
+	delete(s.items, h)
+	s.curByte -= int64(e.size)
+	if e.path != "" {
+		_ = os.Remove(e.path)
+	}
 }
 
 // Has 判断索引里是否存在（不保证磁盘文件仍在；仅供诊断）。
@@ -247,17 +323,14 @@ func (s *Store) Stats() Stats {
 // Close 清空缓存并删掉自己管理的 blob 文件（不删目录本身）。
 func (s *Store) Close() {
 	s.mu.Lock()
-	var paths []string
+	defer s.mu.Unlock()
 	for el := s.lru.Front(); el != nil; el = el.Next() {
 		if p := el.Value.(*entry).path; p != "" {
-			paths = append(paths, p)
+			_ = os.Remove(p)
 		}
 	}
 	s.items = make(map[codec.Hash]*list.Element)
 	s.lru.Init()
 	s.curByte = 0
-	s.mu.Unlock()
-	for _, p := range paths {
-		_ = os.Remove(p)
-	}
+	s.dir = ""
 }
