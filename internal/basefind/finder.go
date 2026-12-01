@@ -131,7 +131,9 @@ func (f *Finder) Remember(body []byte) codec.Hash {
 		if err := writeAtomic(path, body); err != nil {
 			f.err = err
 			f.dir = "" // 后续一律走内存，避免每次请求都失败一次
-			c.body = body
+			// 落盘不可用时保留副本：调用方的 body 缓冲区生命周期不由这里控制，
+			// 旧实现也是复制一份（见改造前的 Remember）。
+			c.body = append([]byte(nil), body...)
 		} else {
 			c.path = path
 		}
