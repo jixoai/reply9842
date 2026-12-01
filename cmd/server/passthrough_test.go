@@ -162,7 +162,7 @@ func newTestRig(t *testing.T) *testRig {
 		cacheMB: 128, spoolDir: filepath.Join(dir, "spool"),
 	}
 	g.srv = &server{
-		c: c, store: store.New(c.cacheMB << 20), spool: sp, col: col,
+		c: c, store: store.New(t.TempDir(), c.cacheMB<<20), spool: sp, col: col,
 		client: &http.Client{Transport: &http.Transport{
 			MaxIdleConns: 20, MaxIdleConnsPerHost: 20,
 			DisableCompression: true, DialContext: ups.dial,

@@ -13,7 +13,8 @@
 服务端 SHALL 支持且仅支持以下参数（默认值以代码为准，README / DEPLOY.md 必须与之一致）：
 `-listen`(0.0.0.0:28443) `-upstream`(http://127.0.0.1:3425)
 `-uphost`(magpie.aiweb.xin) `-cert`/`-key`(必填) `-cache-mb`(256)
-`-spool-dir`(/var/lib/reply9842/spool) `-tmp-mb`(512) `-idem-mb`(2048)
+`-spool-dir`(/var/lib/reply9842/spool) `-store-dir`(<spool-dir>/dicts)
+`-tmp-mb`(512) `-idem-mb`(2048)
 `-upstream-timeout`(10m) `-log` `-stats` `-health-addr`(空) `-health-probe`(false)
 `-dcz2`(true) `-proxy-protocol`(false)。
 
@@ -64,6 +65,41 @@
 
 - **WHEN** nginx 发了 PROXY 头但服务端没开 `-proxy-protocol`
 - **THEN** 握手必然失败（客户端看到 `tcp tls: EOF`），而不是静默连到错误的上游
+
+### Requirement: 字典缓存落盘，内存只留索引
+
+基版本字典 SHALL 存放在 `-store-dir`（默认 `<spool-dir>/dicts`），内存里只保留
+hash→文件 的 LRU 索引；`-cache-mb` 是**磁盘预算**而不是堆预算。启动时清空上次
+运行的残留，只删本包命名的 `*.bin/*.tmp`（不删目录、不删外部文件）。落盘不可用
+时退化为内存模式，并在启动日志明确写出原因。
+
+动机（2026-12-01 owner：服务端峰值内存 ≤200MB、理想 ~100MB）：改造前 256MB
+字典全在堆上，叠加 GOGC 的 2 倍预留，进程常驻 480–770MB。字典是**可重建缓存**
+——删掉只影响下一次 delta 命中，不丢数据，这是能拿磁盘换内存的前提。
+
+验收基准（本机 relay-server + 假上游）：200 条 1.8MB 请求峰值 469MB→29MB；
+并发 8 路 52MB；16MB 大 body × 2 路 202MB（合成极端值，生产最大 6.2MB、均值
+1.48MB）。delta 命中率不变（198/200）。
+
+落地证据：`internal/store/store.go`（线索外 I/O、损坏即 miss）、
+`internal/blobfile/blobfile.go`（命名/原子写/清理契约）、
+`internal/store/store_test.go`。
+
+#### Scenario: 淘汰必须删文件
+
+- **WHEN** 预算 1MB、连续写入 3 条 600KB
+- **THEN** 索引只剩 1 条，目录里也只剩 1 个文件（否则磁盘会无限涨）
+
+#### Scenario: 损坏的文件不能当字典
+
+- **WHEN** 落盘文件被截断或替换
+- **THEN** `Get` 返回 miss 并从索引摘掉，客户端重发全量；不得拿半截字典解出
+  「能解码但内容错」的明文
+
+#### Scenario: 落盘不可用
+
+- **WHEN** `-store-dir` 无法创建（只读盘/权限）
+- **THEN** `Err()` 返回原因，启动日志标注「已退化为内存模式」，功能不变
 
 ### Requirement: 上游必须是同机回环地址
 

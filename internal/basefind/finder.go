@@ -24,15 +24,13 @@
 package basefind
 
 import (
-	"encoding/hex"
 	"hash/maphash"
 	"math/bits"
 	"os"
-	"path/filepath"
 	"slices"
-	"strings"
 	"sync"
 
+	"github.com/jixoai/reply9842/internal/blobfile"
 	"github.com/jixoai/reply9842/internal/codec"
 )
 
@@ -104,7 +102,7 @@ func New(dir string, budgetMB int64) *Finder {
 	// 在里面放别的东西。清理范围严格限定为 64 位十六进制命名的 *.bin/*.tmp，
 	// 且只删文件、不删目录。
 	if st, err := os.Stat(dir); err == nil && st.IsDir() {
-		cleanOwnFiles(dir)
+		blobfile.CleanOwn(dir)
 		f.dir = dir
 		return f
 	}
@@ -114,38 +112,6 @@ func New(dir string, budgetMB int64) *Finder {
 	}
 	f.dir, f.created = dir, true
 	return f
-}
-
-// cleanOwnFiles 删掉目录里符合本包命名规则的文件。
-func cleanOwnFiles(dir string) {
-	ents, err := os.ReadDir(dir)
-	if err != nil {
-		return
-	}
-	for _, e := range ents {
-		if e.IsDir() || !isOwnName(e.Name()) {
-			continue
-		}
-		_ = os.Remove(filepath.Join(dir, e.Name()))
-	}
-}
-
-// isOwnName 判断文件名是否是 basefind 的产物：64 个十六进制字符 + .bin/.tmp。
-func isOwnName(name string) bool {
-	base, ok := strings.CutSuffix(name, ".bin")
-	if !ok {
-		base, ok = strings.CutSuffix(name, ".tmp")
-	}
-	if !ok || len(base) != 64 {
-		return false
-	}
-	for i := 0; i < len(base); i++ {
-		c := base[i]
-		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
-			return false
-		}
-	}
-	return true
 }
 
 // Err 返回落盘不可用的原因（nil 表示正常）。
@@ -175,9 +141,8 @@ func (f *Finder) Remember(body []byte) codec.Hash {
 
 	c := &candidate{hash: h, size: len(body), sketch: sketchFor(f.seed, body)}
 	if f.dir != "" {
-		name := hex.EncodeToString(h[:]) + ".bin"
-		path := filepath.Join(f.dir, name)
-		if err := writeAtomic(path, body); err != nil {
+		path := blobfile.Path(f.dir, h[:])
+		if err := blobfile.Write(f.dir, h[:], body); err != nil {
 			f.err = err
 			f.dir = "" // 后续一律走内存，避免每次请求都失败一次
 			// 落盘不可用时保留副本：调用方的 body 缓冲区生命周期不由这里控制，
@@ -413,25 +378,6 @@ func sketchFor(seed maphash.Seed, b []byte) []uint64 {
 	return out
 }
 
-// writeAtomic 先写临时文件再 rename，避免崩溃留下半截 body 被后续当成基线。
-func writeAtomic(path string, body []byte) error {
-	tmp := strings.TrimSuffix(path, ".bin") + ".tmp"
-	if err := os.WriteFile(tmp, body, 0o600); err != nil {
-		_ = os.Remove(tmp)
-		return err
-	}
-	if err := os.Rename(tmp, path); err != nil {
-		_ = os.Remove(tmp)
-		return err
-	}
-	return nil
-}
-
-// removeFile 删掉候选的落盘 body。
-//
-// 只删文件、不改 candidate：Pick 会在锁外拷走候选表，并发淘汰时它可能
-// 正在 loadBody。字段保持不可变，读到的 path 即使已被删除也只会 open 失败
-// （Pick 跳过该候选），不会产生数据竞争。
 func removeFile(path string) {
 	if path != "" {
 		_ = os.Remove(path)

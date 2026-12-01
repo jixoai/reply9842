@@ -49,6 +49,7 @@ type cfg struct {
 	key            string
 	cacheMB        int64
 	spoolDir       string
+	storeDir       string // 字典落盘目录；空=默认 <spool-dir>/dicts
 	tmpMB          int64
 	idemMB         int64
 	upstreamTimout time.Duration
@@ -83,8 +84,9 @@ func main() {
 		"转发到上游时附加/覆盖的请求头，可重复：-header 'Host: example.com' -header 'X-Foo: bar'")
 	flag.StringVar(&c.cert, "cert", "", "TLS 证书（fullchain）")
 	flag.StringVar(&c.key, "key", "", "TLS 私钥")
-	flag.Int64Var(&c.cacheMB, "cache-mb", 256, "基版本缓存上限（MB，内存）")
+	flag.Int64Var(&c.cacheMB, "cache-mb", 256, "基版本缓存上限（MB，字典落盘，内存只留索引）")
 	flag.StringVar(&c.spoolDir, "spool-dir", "/var/lib/reply9842/spool", "流式 spool 根目录")
+	flag.StringVar(&c.storeDir, "store-dir", "", "字典落盘目录（默认 <spool-dir>/dicts）")
 	flag.Int64Var(&c.tmpMB, "tmp-mb", 512, "活跃区字节预算（MB）")
 	flag.Int64Var(&c.idemMB, "idem-mb", 2048, "幂等区字节预算（MB）")
 	flag.DurationVar(&c.upstreamTimout, "upstream-timeout", 10*time.Minute, "上游请求超时")
@@ -172,6 +174,14 @@ func main() {
 	}
 	defer sp.Close()
 
+	// 字典落盘目录默认跟着 spool：两者都是**可重建缓存**，放同一个数据根下，
+	// 备份/清理时可以一起处理。-store-dir 可覆盖。
+	if c.storeDir == "" {
+		c.storeDir = filepath.Join(c.spoolDir, "dicts")
+	}
+	dicts := store.New(c.storeDir, c.cacheMB<<20)
+	defer dicts.Close()
+
 	log.Printf("relay-server 启动")
 	log.Printf("  隧道监听    %s（QUIC + TCP/TLS 同端口）", c.listen)
 	log.Printf("  上游        %s (Host: %s)", c.upstream, c.upHost)
@@ -183,7 +193,11 @@ func main() {
 		sort.Strings(names)
 		log.Printf("  附加请求头  %s", strings.Join(names, ", "))
 	}
-	log.Printf("  基版本缓存  %d MB（内存，内容寻址）", c.cacheMB)
+	if err := dicts.Err(); err != nil {
+		log.Printf("  基版本缓存  %d MB（落盘不可用：%v；已退化为内存模式）", c.cacheMB, err)
+	} else {
+		log.Printf("  基版本缓存  %d MB（磁盘 %s，内容寻址）", c.cacheMB, c.storeDir)
+	}
 	if c.dcz2 {
 		log.Printf("  编码协商    dcz2 开（accept reply9842/2 + reply9842/1；上行 dcz/dcz2 两种都能解）")
 	} else {
@@ -194,7 +208,7 @@ func main() {
 	log.Printf("  日志        %s", c.logPath)
 
 	s := &server{
-		c: &c, store: store.New(c.cacheMB << 20), spool: sp, col: col,
+		c: &c, store: dicts, spool: sp, col: col,
 		client: &http.Client{
 			Timeout: 0,
 			Transport: &http.Transport{

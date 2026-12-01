@@ -260,7 +260,8 @@ IP 划分，丢了源 IP 会让所有用户共用一个作用域。
 | `-uphost` | `magpie.aiweb.xin` | 转发时覆盖的 Host 头（等价于 `-header 'Host: …'`）|
 | `-header` | 空 | 转发到上游时附加/覆盖的请求头，可重复：`-header 'Host: x' -header 'X-Foo: bar'` |
 | `-cert` / `-key` | 必填 | TLS 证书 |
-| `-cache-mb` | `256` | 基版本缓存上限（内存，内容寻址 LRU）|
+| `-cache-mb` | `256` | 基版本缓存上限（MB，**字典落盘**，内存只留索引）。删掉只会让下一次 delta miss，不会丢数据 |
+| `-store-dir` | `<spool-dir>/dicts` | 字典落盘目录。启动时清空上次运行的残留（只删本包命名的 `*.bin/*.tmp`）|
 | `-spool-dir` | `/var/lib/reply9842/spool` | 流式响应 spool 根目录 |
 | `-tmp-mb` | `512` | 活跃区字节预算 |
 | `-idem-mb` | `2048` | 幂等区字节预算 |

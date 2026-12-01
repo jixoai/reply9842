@@ -19,7 +19,7 @@ import (
 // newDcz2TestServer 造一个只供 decodeBody 用的最小 server（store 是唯一依赖）
 func newDcz2TestServer(t *testing.T, dcz2 bool) (*server, *store.Store) {
 	t.Helper()
-	st := store.New(8 << 20)
+	st := store.New(t.TempDir(), 8<<20)
 	return &server{c: &cfg{dcz2: dcz2}, store: st}, st
 }
 
