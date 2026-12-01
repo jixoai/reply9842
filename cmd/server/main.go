@@ -421,6 +421,16 @@ func (s *server) serveOne(a transport.Accept) (keepAlive bool, err error) {
 
 	// ---- 取得 spool 条目 ----
 	entry, existing, err := s.spool.Acquire(keyArr)
+	// 已完成但不可复用的条目（上游 5xx / 中途断开 / 成功但空 body）不能原样
+	// 重放：否则同 key 的重试永远拿到同一份失败（owner 2026-12-01 线上实测
+	// 「一直在重试」）。丢掉旧条目，让下面的 startPump 重新请求上游。
+	if err == nil && existing && entry.IsComplete() && !entry.Reusable() {
+		st, _, _ := entry.Head()
+		log.Printf("丢弃不可复用的旧条目 key=%x status=%d written=%d",
+			keyArr[:4], st, entry.Written())
+		s.spool.Drop(keyArr)
+		entry, existing, err = s.spool.Acquire(keyArr)
+	}
 	if err != nil {
 		s.fail(a.Conn, "spool: "+err.Error())
 		rec.Status, rec.Err = 500, err.Error()

@@ -73,6 +73,10 @@ type sidecar struct {
 	// Compressed .dat 里存的是 zstd 流（下行压缩），恢复后必须按压缩解读，
 	// 否则会把压缩字节当明文推给客户端。
 	Compressed bool `json:"compressed,omitempty"`
+	// Uncacheable / Err 必须持久化：重启后若把它们当正常条目恢复，
+	// 失败响应又会被重放——同 key 的重试永远拿到同一份失败。
+	Uncacheable bool   `json:"uncacheable,omitempty"`
+	Err         string `json:"err,omitempty"`
 }
 
 // Entry 一次请求的响应缓冲
@@ -822,6 +826,24 @@ func (e *Entry) finishLocked() {
 	e.notify = make(chan struct{})
 }
 
+// Reusable 这条**已完成**条目能否被同 key 的新请求直接复用。
+//
+// 失败与异常响应绝不能固化（2026-12-01 owner 线上报告「一直在重试」）：
+// 上游 5xx、中途断开（Finish err）、成功但空 body——复用它们会让客户端每次
+// 重试都原样拿到同一份失败。不可复用 ≠ 立即删除：正在续传的客户端仍可继续
+// 读取（Drop 只发生在同 key 的新请求到来时）。
+func (e *Entry) Reusable() bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if !e.complete || e.uncacheable || e.err != nil {
+		return false
+	}
+	if e.headSet && (e.headStatus < 200 || e.headStatus >= 300) {
+		return false
+	}
+	return e.written > 0
+}
+
 // MarkUncacheable 标记该条目不可复用。
 //
 // 场景：上游连接失败（0 字节 + error）或返回 4xx/5xx。这类结果如果留在
@@ -1165,7 +1187,8 @@ func (m *Manager) hydrateOne(name string) (*Entry, bool) {
 		state: StateComplete, inIdem: true, // 重启后不知上游状态，保守标记 Complete
 		written: sc.Written, complete: true,
 		compressed: sc.Compressed, wire: st.Size(),
-		headStatus: sc.Status, headHeaders: sc.Headers, headSet: true,
+		uncacheable: sc.Uncacheable,
+		headStatus:  sc.Status, headHeaders: sc.Headers, headSet: true,
 		notify:    make(chan struct{}),
 		createdAt: st.ModTime(), lastAccess: st.ModTime(),
 	}
@@ -1173,6 +1196,9 @@ func (m *Manager) hydrateOne(name string) (*Entry, bool) {
 	// 压缩条目不能这么退——文件大小是 wire 字节，当明文长度会让续传多读。
 	if e.written == 0 && !e.compressed {
 		e.written = st.Size()
+	}
+	if sc.Err != "" {
+		e.err = errors.New(sc.Err)
 	}
 	return e, true
 }
@@ -1230,6 +1256,18 @@ func (e *Entry) scanEventsLockedFile() {
 // 重启后内存表是空的：这里先按 key 到幂等区**冷查**（文件名可推导，O(1)），
 // 命中就水合成 Entry。只有冷查也落空才新建 tmp 条目——启动时不再需要把
 // 两万多个条目全扫进内存（见 New 的注释）。
+// Drop 丢弃一个条目及其落盘文件。
+//
+// 用途：同 key 的新请求发现旧条目不可复用（失败/空响应）时，必须先把它清掉；
+// 否则 Acquire 会把这份失败原样重放给新请求。
+func (m *Manager) Drop(key [32]byte) {
+	m.mu.Lock()
+	if e, ok := m.entries[key]; ok {
+		m.removeLocked(e)
+	}
+	m.mu.Unlock()
+}
+
 func (m *Manager) Acquire(key [32]byte) (*Entry, bool, error) {
 	m.mu.Lock()
 	if m.closed {
@@ -1312,41 +1350,16 @@ func (m *Manager) hitLocked(key [32]byte) (*Entry, bool) {
 // sidecar 里的 key 必须与请求 key 完全一致：不一致说明是哈希前缀碰撞或残骸，
 // 宁可当 miss（客户端重发），也不能把别人的响应喂给这个请求。
 func (m *Manager) loadIdemByKey(key [32]byte) (*Entry, bool) {
+	// 与启动补水共用同一实现：字段（尤其 uncacheable/err 这类「失败标记」）
+	// 只在 hydrateOne 里维护一处，避免两份代码漂移。
 	base := fmt.Sprintf("%x", key[:16])
-	path := filepath.Join(m.dir, "idem", base+".dat")
-	metaPath := filepath.Join(m.dir, "idem", base+".meta")
-
-	raw, err := os.ReadFile(metaPath)
-	if err != nil {
+	e, ok := m.hydrateOne(base + ".dat")
+	if !ok {
 		return nil, false
 	}
-	var sc sidecar
-	if json.Unmarshal(raw, &sc) != nil {
+	if e.Key != key {
+		// 文件名只有 16 字节前缀；完整 key 不符说明是另一条（或碰撞）
 		return nil, false
-	}
-	rawKey, kerr := hex.DecodeString(sc.Key)
-	if kerr != nil || len(rawKey) != 32 || !bytes.Equal(rawKey, key[:]) {
-		return nil, false
-	}
-	st, serr := os.Stat(path)
-	if serr != nil {
-		return nil, false
-	}
-
-	e := &Entry{
-		Key: key, mgr: m, path: path,
-		state: StateComplete, inIdem: true,
-		written: sc.Written, complete: true,
-		compressed: sc.Compressed, wire: st.Size(),
-		headStatus: sc.Status, headHeaders: sc.Headers, headSet: true,
-		notify:    make(chan struct{}),
-		createdAt: st.ModTime(), lastAccess: st.ModTime(),
-		// eventsReady=false：按 event id 续传时才扫盘建索引（sync.Once）
-	}
-	// 老 sidecar 没有 Written 字段（旧版本写入 0）：退回文件大小。
-	// 压缩条目不能这么退——文件大小是 wire 字节，当明文长度会让续传多读。
-	if e.written == 0 && !e.compressed {
-		e.written = st.Size()
 	}
 	return e, true
 }
@@ -1437,8 +1450,13 @@ func (m *Manager) persistHead(e *Entry) {
 func (m *Manager) writeSidecar(e *Entry) {
 	e.mu.Lock()
 	path := e.path
+	errStr := ""
+	if e.err != nil {
+		errStr = e.err.Error()
+	}
 	sc := sidecar{Key: hex.EncodeToString(e.Key[:]), Status: e.headStatus,
-		Headers: e.headHeaders, Written: e.written, Compressed: e.compressed}
+		Headers: e.headHeaders, Written: e.written, Compressed: e.compressed,
+		Uncacheable: e.uncacheable, Err: errStr}
 	headSet := e.headSet
 	e.mu.Unlock()
 
