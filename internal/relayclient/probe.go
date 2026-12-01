@@ -78,6 +78,12 @@ func ProbeRoute(ctx context.Context, r route.Route, insecure bool) (ProbeResult,
 		Dcz2:        conn.SupportsDcz2(),
 	}
 
+	// 拨号期间用户可能已经点了「取消测试」：先看一眼 ctx，
+	// 免得为一个已经被放弃的探测再等满 pingConn 的 2.5 秒读超时。
+	if cerr := ctx.Err(); cerr != nil {
+		return res, cerr
+	}
+
 	// Ping 与握手分开计时：用户看「通了但很慢」和「连都连不上」是两件事。
 	pingStart := time.Now()
 	if err := pingConn(conn); err != nil {

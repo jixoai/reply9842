@@ -129,7 +129,19 @@ func (r Route) SetEnabled(on bool) Route {
 // Normalize 补齐默认值并去空白。幂等。
 func (r Route) Normalize() Route {
 	r.ID = strings.TrimSpace(r.ID)
-	r.Server = strings.TrimSpace(r.Server)
+	// Server 剥离 scheme（http:// / https:// / tcp:// / quic://）与尾部斜杠。
+	//
+	// 为什么必须做（2026-12-01 实战）：用户在 GUI 编辑区把浏览器地址栏里的
+	// 完整 URL 粘进来，存下 `https://magpie.aiweb.xin:28443`，而 server 的
+	// 契约是 `host:port` —— SplitHostPort 报 "too many colons in address"，
+	// 整条线路直接不可用。粘贴 URL 是最自然的动作，不该由用户去理解
+	// 「这里只能填 host:port」。
+	//
+	// 放在 Normalize 而不是各个入口：GUI 编辑区、CLI 的 -routes-file、
+	// 手改 settings.json 三条路都经过这里，改一处就全覆盖。
+	// （relayclient.NormalizeTarget 有同样逻辑，但那一层在 route 之上，
+	// 这里不能反向依赖它。）
+	r.Server = stripTargetScheme(strings.TrimSpace(r.Server))
 	r.ServerName = strings.TrimSpace(r.ServerName)
 	r.Proxy = strings.TrimSpace(r.Proxy)
 	r.LocalAddr = strings.TrimSpace(r.LocalAddr)
@@ -355,4 +367,26 @@ func (s Set) Equal(o Set) bool {
 		}
 	}
 	return true
+}
+
+// stripTargetScheme 去掉用户从浏览器/文档里粘贴过来的 URL 外壳。
+//
+// 只剥「明确的协议前缀 + 尾部斜杠 + 路径」，不碰其余部分：`h:badport`
+// 这类非法值仍原样留给 Validate 报错（不能在这里瞎修，否则错误会被掩盖）。
+func stripTargetScheme(s string) string {
+	if s == "" {
+		return s
+	}
+	lower := strings.ToLower(s)
+	for _, p := range []string{"https://", "http://", "tcp://", "quic://"} {
+		if strings.HasPrefix(lower, p) {
+			s = s[len(p):]
+			break
+		}
+	}
+	// 粘 URL 时常见的尾巴：「/」「/v1/messages」之类。只取第一个路径段。
+	if i := strings.IndexByte(s, '/'); i >= 0 {
+		s = s[:i]
+	}
+	return strings.TrimSpace(s)
 }

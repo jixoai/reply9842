@@ -644,3 +644,66 @@ func TestPendingAndEditProbeIndependent(t *testing.T) {
 		t.Fatal("新草稿不该带着上一次的探测结果")
 	}
 }
+
+// 探测进行中必须给可点的「取消测试」（owner 2026-12-01：「测试连接这动作
+// 要能取消，不然有时候一直卡着」）。
+//
+// 之前的写法是置灰显示「测试中…」，拨号最坏要等满 20 秒超时，
+// 用户填错地址时毫无自救手段。
+func TestProbeShowsCancelWhileTesting(t *testing.T) {
+	a := newTestApp(t)
+	a.tab = tabSettings
+	a.routesExpanded = true
+	a.routesDraft = route.Set{{
+		ID: "香港", Kind: route.KindDirect, Server: "magpie.aiweb.xin:28443",
+	}}
+	a.appliedRoutes = a.routesDraft.Normalize()
+	a.setEditingRoute(0)
+
+	// 探测进行中
+	cancelled := false
+	a.editProbe.testing = true
+	a.editProbe.cancel = func() { cancelled = true }
+
+	tt := ui.NewTester(a.view, defaultWinWidth, defaultWinHeight)
+	if !tt.HasText("取消测试") {
+		t.Fatalf("探测中应显示「取消测试」：%q", tt.Texts())
+	}
+	if tt.HasText("测试中…") {
+		t.Fatalf("不该再显示不可点的「测试中…」：%q", tt.Texts())
+	}
+
+	// 点取消 → ctx 被取消、状态清空、不残留错误
+	if err := tt.Click("取消测试"); err != nil {
+		t.Fatalf("点「取消测试」失败：%v", err)
+	}
+	if !cancelled {
+		t.Fatal("取消必须真的取消 ctx（否则拨号还在跑）")
+	}
+	if a.editProbe.testing || a.editProbe.cancel != nil {
+		t.Fatalf("取消后状态应清空，实际 %+v", a.editProbe)
+	}
+	if a.editProbe.err != nil {
+		t.Fatal("主动取消不该留下错误（那会被读成「线路不通」）")
+	}
+}
+
+// 字段改动时，进行中的探测也要被取消（结果反正要丢弃，不该继续占连接）。
+func TestFieldEditCancelsInFlightProbe(t *testing.T) {
+	a := newTestApp(t)
+	a.routesDraft = route.Set{{
+		ID: "香港", Kind: route.KindDirect, Server: "magpie.aiweb.xin:28443",
+	}}
+	a.editProbe.testing = true
+	cancelled := false
+	a.editProbe.cancel = func() { cancelled = true }
+
+	a.editProbe.reset()
+
+	if !cancelled {
+		t.Fatal("reset 应取消在飞的探测")
+	}
+	if a.editProbe.testing {
+		t.Fatal("reset 后不该还在 testing")
+	}
+}

@@ -818,3 +818,35 @@ func TestServerNameSurvivesRoundTrip(t *testing.T) {
 		t.Fatalf("server_name 未往返: %s", raw)
 	}
 }
+
+// 用户从浏览器粘贴完整 URL 时，server 必须被自动规范化。
+//
+// 2026-12-01 实战：owner 在 GUI 编辑区填了 https://magpie.aiweb.xin:28443，
+// 存下来后整条线路 Validate 失败（too many colons in address），
+// 「测试连接」也测不了。粘贴 URL 是最自然的动作，不该由用户理解 host:port 契约。
+func TestServerSchemeStripped(t *testing.T) {
+	cases := map[string]string{
+		"https://magpie.aiweb.xin:28443":         "magpie.aiweb.xin:28443",
+		"http://magpie.aiweb.xin:28443":          "magpie.aiweb.xin:28443",
+		"HTTPS://magpie.aiweb.xin:28443":         "magpie.aiweb.xin:28443", // 大小写
+		"https://magpie.aiweb.xin:28443/":        "magpie.aiweb.xin:28443",
+		"https://magpie.aiweb.xin:28443/v1/msgs": "magpie.aiweb.xin:28443",
+		"  https://magpie.aiweb.xin  ":           "magpie.aiweb.xin:28443",
+		"tcp://magpie.aiweb.xin:28443":           "magpie.aiweb.xin:28443",
+		"magpie.aiweb.xin:28443":                 "magpie.aiweb.xin:28443",
+		// 非法端口不能被"修"，要留给 Validate 报
+		"https://magpie.aiweb.xin:badport": "magpie.aiweb.xin:badport",
+	}
+	for in, want := range cases {
+		r := Route{ID: "x", Kind: KindDirect, Server: in}.Normalize()
+		if r.Server != want {
+			t.Errorf("server %q → %q，期望 %q", in, r.Server, want)
+		}
+	}
+	// 带 scheme 的代理线路现在必须能通过校验（这就是用户那条坏掉的配置）
+	r := Route{ID: "Clash", Kind: KindProxy,
+		Server: "https://magpie.aiweb.xin:28443", Proxy: "http://127.0.0.1:17890"}.Normalize()
+	if err := r.Validate(); err != nil {
+		t.Fatalf("粘 URL 的配置应能通过校验，实际: %v", err)
+	}
+}

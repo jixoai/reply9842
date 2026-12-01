@@ -1199,10 +1199,25 @@ type routeProbe struct {
 	err error
 	// gen 世代号：用户连点测试、改字段、或收起编辑区后，旧结果必须丢弃。
 	gen int
+	// cancel 中止进行中的探测（testing 为真时非 nil）。
+	//
+	// 为什么需要它（owner 2026-12-01：「测试连接这动作要能取消，不然有时候
+	// 一直卡着」）：拨号最坏要等满 20 秒超时（QUIC 探测 + TLS 握手 + 代理
+	// CONNECT 串起来）。用户填错地址时只能干等，而「取消」是零成本的自救。
+	// transport.Dial 全程用 ctx（DialContext / HandshakeContext），
+	// 所以取消能真正中断拨号，不只是 UI 假象。
+	cancel context.CancelFunc
 }
 
 // reset 作废进行中/已完成的结果（字段一改，之前的结论就不再成立）。
 func (p *routeProbe) reset() {
+	// 若探测还在飞，先取消：字段已经变了，那次结果反正要丢弃，
+	// 让它继续占用连接与 goroutine 没有意义。
+	if p.cancel != nil {
+		p.cancel()
+		p.cancel = nil
+	}
+	p.testing = false
 	p.result, p.err = nil, nil
 	p.gen++
 }

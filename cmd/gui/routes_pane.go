@@ -13,6 +13,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"strings"
@@ -523,26 +524,46 @@ func (a *app) testEditingRoute() {
 // （改草稿 / 收起草稿），对应槽位的 gen 已经递增，回调比对失败后丢弃结果。
 func (a *app) probeAsync(p *routeProbe, r route.Route) {
 	gen := p.start()
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	p.cancel = cancel // 供「取消测试」按钮中断
 	insecure := a.insecure
 	a.invalidate()
 
 	a.runAsync(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-		defer cancel()
 		res, err := relayclient.ProbeRoute(ctx, r, insecure)
+		cancel() // 无论成败都释放 ctx，别把计时器挂到超时
 		a.runMain(func() {
 			if gen != p.gen {
 				return // 过期：字段已改 / 已取消 / 又点了一次
 			}
 			p.testing = false
-			if err != nil {
+			p.cancel = nil
+			switch {
+			case errors.Is(err, context.Canceled):
+				// 用户主动取消，不是「线路不通」：别把红色错误留在界面上。
+			case err != nil:
 				p.err = err
-			} else {
+			default:
 				p.result = &res
 			}
 			a.invalidate()
 		})
 	})
+}
+
+// cancelProbe 中止进行中的探测。
+//
+// owner 2026-12-01：「测试连接这动作要能取消，不然有时候一直卡着」。
+// gen 递增让在飞的回调失效，所以取消后不会又冒出一个结果。
+func (a *app) cancelProbe(p *routeProbe) {
+	if p.cancel != nil {
+		p.cancel()
+		p.cancel = nil
+	}
+	p.testing = false
+	p.result, p.err = nil, nil
+	p.gen++
+	a.invalidate()
 }
 
 // removeRoute 删掉一条线路。
@@ -947,12 +968,21 @@ func (a *app) probeRow(c *ui.Context, p *glass.Palette, key string,
 	// 校验不过时也置灰：字段没填全，拨号必然失败，让它可点只会白等一个超时。
 	canProbe := r.Normalize().Validate() == nil
 	ui.Row(c).Padding(6, 0).AlignItems(ui.Center).Gap(8).Children(func() {
+		// 测试中按钮变「取消测试」且**保持可点**。之前的写法是置灰显示
+		// 「测试中…」，用户只能干等满 20 秒超时（QUIC 探测 + TLS 握手 +
+		// 代理 CONNECT 串起来），填错地址时毫无自救手段。
 		label := "测试连接"
+		disabled := !canProbe
 		if probe.testing {
-			label = "测试中…"
+			label = "取消测试"
+			disabled = false
 		}
-		if a.actionButton(c, p, key, label, false, probe.testing || !canProbe).Clicked() {
-			onTest()
+		if a.actionButton(c, p, key, label, false, disabled).Clicked() {
+			if probe.testing {
+				a.cancelProbe(probe)
+			} else {
+				onTest()
+			}
 		}
 		switch {
 		case probe.testing:
