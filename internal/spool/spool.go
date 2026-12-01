@@ -1256,18 +1256,6 @@ func (e *Entry) scanEventsLockedFile() {
 // 重启后内存表是空的：这里先按 key 到幂等区**冷查**（文件名可推导，O(1)），
 // 命中就水合成 Entry。只有冷查也落空才新建 tmp 条目——启动时不再需要把
 // 两万多个条目全扫进内存（见 New 的注释）。
-// Drop 丢弃一个条目及其落盘文件。
-//
-// 用途：同 key 的新请求发现旧条目不可复用（失败/空响应）时，必须先把它清掉；
-// 否则 Acquire 会把这份失败原样重放给新请求。
-func (m *Manager) Drop(key [32]byte) {
-	m.mu.Lock()
-	if e, ok := m.entries[key]; ok {
-		m.removeLocked(e)
-	}
-	m.mu.Unlock()
-}
-
 func (m *Manager) Acquire(key [32]byte) (*Entry, bool, error) {
 	m.mu.Lock()
 	if m.closed {

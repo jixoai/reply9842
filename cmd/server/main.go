@@ -428,7 +428,7 @@ func (s *server) serveOne(a transport.Accept) (keepAlive bool, err error) {
 		st, _, _ := entry.Head()
 		log.Printf("丢弃不可复用的旧条目 key=%x status=%d written=%d",
 			keyArr[:4], st, entry.Written())
-		s.spool.Drop(keyArr)
+		s.spool.Evict(keyArr)
 		entry, existing, err = s.spool.Acquire(keyArr)
 	}
 	if err != nil {

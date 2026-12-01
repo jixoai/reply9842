@@ -153,20 +153,40 @@ DeltaMiss 四种情况都不续传。重试次数由 `-max-resume` 控制，退�
 - **WHEN** 上游返回业务性失败（`Fatal` 置位）
 - **THEN** 立即结束，不消耗重试配额——重放只会换来同样结果
 
-### Requirement: 失败响应不得污染幂等缓存
+### Requirement: 失败与空响应不得进入幂等复用
 
-上游不可达或非 2xx 的条目 SHALL 标记 `uncacheable` 并在推送完成后立即 Evict，不进入
-复用池。原缺陷：香港 magpie-b 因 OOM 被杀后产生 `written=0` 的空响应被标记为已完成，
-同 key 之后**永久**命中空响应。
+上游不可达、非 2xx、**成功但 0 字节**、或上游中途断开（`Finish(err)`）的条目 SHALL
+判定为不可复用（`Entry.Reusable()`）。同 key 的新请求发现旧条目已完成但不可复用时，
+SHALL 先 `Evict` 再重新请求上游。
 
-落地证据：`internal/spool/spool.go:770`（`MarkUncacheable`）、
-`internal/spool/spool.go:419` 附近的 `TestUncacheableEviction`、
-`cmd/server/main.go:557` 附近 `startPump` 内的置位逻辑。
+不可复用 ≠ 立即删除：正在续传的客户端仍可读完已产生的字节——删除只发生在
+同 key 的新请求到来时（幂等区要同时服务「续传」和「重试复用」两种语义）。
+
+不可复用标记（含失败原因）SHALL 持久化到 sidecar，进程重启后依然生效。
+
+动机（两次真实故障）：香港 magpie-b 因 OOM 被杀后产生 `written=0` 的空响应被
+标记为已完成，同 key 之后**永久**命中空响应；2026-12-01 又实测出上游 500 被
+原样重放——当时 `MarkUncacheable` 只作用于字典缓存，spool 的 `promote` 并未检查它，
+客户端每次重试都拿到同一份失败。
+
+落地证据：`internal/spool/spool.go`（`Entry.Reusable`、`sidecar.Uncacheable/Err`、
+`Manager.Evict`）、`cmd/server/main.go`（Acquire 后丢弃不可复用条目）、
+`cmd/server/retry_cache_test.go`、`internal/spool/reusable_test.go`。
 
 #### Scenario: 上游失败后同 key 能拿到正确结果
 
-- **WHEN** 某 key 的首次请求因上游不可达失败
-- **THEN** 该条目被立即驱逐，上游恢复后同 key 请求会重新发上游
+- **WHEN** 某 key 的首次请求因上游 500 失败
+- **THEN** 同 key 的重试重新请求上游（不是重放 500）；上游恢复后拿到正确结果
+
+#### Scenario: 空 200 不被复用
+
+- **WHEN** 上游返回 200 但 0 字节
+- **THEN** 该条目不可复用，同 key 重试重新请求上游
+
+#### Scenario: 正常响应仍然复用
+
+- **WHEN** 上游返回 200 且有 body
+- **THEN** 同 key 的重复请求直接复用，不再请求上游（省上游成本的前提不变）
 
 ## 非目标
 
