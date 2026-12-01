@@ -18,8 +18,13 @@ package store
 
 import (
 	"container/list"
+	"encoding/hex"
 	"os"
+	"path/filepath"
+	"sort"
+	"strings"
 	"sync"
+	"time"
 
 	"github.com/jixoai/reply9842/internal/blobfile"
 	"github.com/jixoai/reply9842/internal/codec"
@@ -31,6 +36,12 @@ import (
 // 永远不会被引用；落盘只会把它变成 4KB 文件块，海量小请求（探针/OPTIONS）
 // 会把 -cache-mb 的预算换成几万个 inode。
 const MinBodySize = 4096
+
+// maxEntries 是索引条目数上限（内存护栏）。
+//
+// 每条约 100 字节，但「大量 4KB 小 body」能把 256MB 预算换成 6 万条；
+// 按条数再封一层，索引内存就不会随请求形态漂移。
+const maxEntries = 20000
 
 // Store 内容寻址字节上限 LRU
 type Store struct {
@@ -89,9 +100,73 @@ func New(dir string, maxByte int64) *Store {
 		s.dirErr = err
 		return s
 	}
-	blobfile.CleanOwn(dir)
+	// 只清崩溃残留的 .tmp；.bin 是**持久缓存**，重启后直接重建索引。
+	// 这样客户端的历史基线在服务重启后仍然有效，不会出现「重启一次、
+	// 所有会话各吃一次 delta-miss」的带宽尖峰。
+	blobfile.CleanTemp(dir)
 	s.dir = dir
+	s.loadExisting(dir)
 	return s
+}
+
+// loadExisting 用文件名（= 内容哈希）与 stat 重建索引，不读 body。
+//
+// 顺序按 mtime 从新到旧；超出预算或条目上限的旧文件直接删掉（它们已经
+// 不可能被淘汰路径回收——没进索引就没人管）。内容损坏由解码端的字典
+// 哈希校验兜底。
+func (s *Store) loadExisting(dir string) {
+	type file struct {
+		hash codec.Hash
+		size int
+		path string
+		mod  time.Time
+	}
+	var files []file
+	f, err := os.Open(dir)
+	if err != nil {
+		return
+	}
+	for {
+		des, derr := f.ReadDir(4096)
+		for _, de := range des {
+			if de.IsDir() || !strings.HasSuffix(de.Name(), blobfile.Ext) {
+				continue
+			}
+			var h codec.Hash
+			raw, herr := hex.DecodeString(strings.TrimSuffix(de.Name(), blobfile.Ext))
+			if herr != nil || len(raw) != len(h) {
+				continue
+			}
+			copy(h[:], raw)
+			info, ierr := de.Info()
+			if ierr != nil {
+				continue
+			}
+			files = append(files, file{hash: h, size: int(info.Size()), path: filepath.Join(dir, de.Name()), mod: info.ModTime()})
+		}
+		if derr != nil || len(des) == 0 {
+			break
+		}
+	}
+	f.Close()
+	sort.Slice(files, func(i, j int) bool { return files[i].mod.After(files[j].mod) })
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, x := range files {
+		drop := x.size < MinBodySize || s.curByte+int64(x.size) > s.maxByte || len(s.items) >= maxEntries
+		if _, dup := s.items[x.hash]; dup {
+			drop = true
+		}
+		if drop {
+			_ = os.Remove(x.path)
+			continue
+		}
+		s.gen++
+		e := &entry{hash: x.hash, size: x.size, gen: s.gen, path: x.path}
+		s.items[x.hash] = s.lru.PushBack(e) // 新→旧依次 PushBack：front 最新
+		s.curByte += int64(x.size)
+	}
 }
 
 // probeWritable 用一次临时文件创建/删除判断目录是否可写。
@@ -321,16 +396,11 @@ func (s *Store) Stats() Stats {
 }
 
 // Close 清空缓存并删掉自己管理的 blob 文件（不删目录本身）。
+// Close 释放索引。落盘的 .bin 是持久缓存，不删除——下次启动直接重建索引。
 func (s *Store) Close() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	for el := s.lru.Front(); el != nil; el = el.Next() {
-		if p := el.Value.(*entry).path; p != "" {
-			_ = os.Remove(p)
-		}
-	}
 	s.items = make(map[codec.Hash]*list.Element)
 	s.lru.Init()
 	s.curByte = 0
-	s.dir = ""
 }

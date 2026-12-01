@@ -285,14 +285,41 @@ func TestConcurrentPutGet(t *testing.T) {
 	}
 }
 
-func TestCloseRemovesOwnFiles(t *testing.T) {
+// TestReopenKeepsCache 重启后从磁盘重建索引：客户端的基线不应因服务重启而失效。
+func TestReopenKeepsCache(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "dicts")
 	s := New(dir, 8<<20)
-	s.Put(bodyN('z', 32<<10))
+	body := bodyN('z', 32<<10)
+	h := s.Put(body)
 	s.Close()
+
+	s2 := New(dir, 8<<20)
+	defer s2.Close()
+	if got, ok := s2.Get(h); !ok || len(got) != len(body) {
+		t.Fatal("重启后应命中磁盘上的字典")
+	}
+	if s2.Stats().Items != 1 {
+		t.Fatalf("重建索引应有 1 条: %+v", s2.Stats())
+	}
+}
+
+// TestReopenEnforcesBudget 预算收紧后，重启只保留预算内的最新条目，旧的删文件。
+func TestReopenEnforcesBudget(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "dicts")
+	s := New(dir, 8<<20)
+	for i := byte(1); i <= 3; i++ {
+		s.Put(bodyN(i, 600<<10))
+	}
+	s.Close()
+
+	s2 := New(dir, 1<<20)
+	defer s2.Close()
+	if got := s2.Stats().Items; got != 1 {
+		t.Fatalf("收紧预算后应只剩 1 条，实际 %d", got)
+	}
 	ents, _ := os.ReadDir(dir)
-	if len(ents) != 0 {
-		t.Fatalf("Close 后不应留下 blob，实际 %d", len(ents))
+	if len(ents) != 1 {
+		t.Fatalf("应收敛磁盘文件，实际 %d", len(ents))
 	}
 }
 

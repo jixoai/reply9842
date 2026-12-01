@@ -116,6 +116,25 @@ func isHex64(s string) bool {
 	return true
 }
 
+// CleanTemp 只清理残留的 .tmp（写入中途崩溃的产物），保留 .bin。
+//
+// 与 CleanOwn 分开：blob 目录可能被当作持久缓存使用（服务端字典），
+// 启动时要删的只是半截临时文件。
+func CleanTemp(dir string) {
+	ents, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	for _, e := range ents {
+		if e.IsDir() || !IsOwnName(e.Name()) {
+			continue
+		}
+		if strings.HasSuffix(e.Name(), TmpExt) {
+			_ = os.Remove(filepath.Join(dir, e.Name()))
+		}
+	}
+}
+
 // CleanOwn 删除目录里符合本包命名规则的文件（含残留的 .tmp）。
 //
 // 只删文件、不删目录、不递归：目录本身可能不属于调用方。

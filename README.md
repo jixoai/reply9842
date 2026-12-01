@@ -261,7 +261,7 @@ IP 划分，丢了源 IP 会让所有用户共用一个作用域。
 | `-header` | 空 | 转发到上游时附加/覆盖的请求头，可重复：`-header 'Host: x' -header 'X-Foo: bar'` |
 | `-cert` / `-key` | 必填 | TLS 证书 |
 | `-cache-mb` | `256` | 基版本缓存上限（MB，**字典落盘**，内存只留索引）。删掉只会让下一次 delta miss，不会丢数据 |
-| `-store-dir` | `<spool-dir>/dicts` | 字典落盘目录。启动时清空上次运行的残留（只删本包命名的 `*.bin/*.tmp`）|
+| `-store-dir` | `<spool-dir>/dicts` | 字典落盘目录。**持久缓存**：重启时用文件名重建索引（只清 `.tmp` 残留），客户端基线不会因重启失效 |
 | `-spool-dir` | `/var/lib/reply9842/spool` | 流式响应 spool 根目录 |
 | `-tmp-mb` | `512` | 活跃区字节预算 |
 | `-idem-mb` | `512` | 幂等区字节预算 |
