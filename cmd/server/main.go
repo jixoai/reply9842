@@ -64,6 +64,9 @@ type cfg struct {
 	// 置 false 时只接受 reply9842/1、也拒解 EncDcz2 —— 与新客户端协商回落到
 	// reply9842/1（它们只会用私有 dcz），行为与 v0.3.10 完全一致。
 	dcz2 bool
+
+	// proxyProtocol 剥掉 PROXY protocol v1 头。零值 false = 与旧行为一致。
+	proxyProtocol bool
 }
 
 func main() {
@@ -103,6 +106,9 @@ func main() {
 	flag.BoolVar(&c.dcz2, "dcz2", true,
 		"上行 dcz2（RFC 9842 §5）支持：accept reply9842/2，并解码 EncDcz2 请求。\n"+
 			"置 false 与 v0.3.10 行为完全一致（只 accept reply9842/1，EncDcz2 一律拒绝）")
+	flag.BoolVar(&c.proxyProtocol, "proxy-protocol", false,
+		"剥掉连接开头的 PROXY protocol v1 头。\n"+
+			"前置 nginx stream（proxy_protocol on）时必须开启；直连客户端不受影响")
 	flag.Parse()
 
 	// 上游候选列表在启动时校验：配错了就该立刻退出，而不是等到第一个请求
@@ -205,7 +211,10 @@ func main() {
 
 	// Dcz2 显式开启（transport 的零值是「只收 v1」）：只有本进程的 decodeBody
 	// 具备 EncDcz2 分支时，服务端才允许出现在 reply9842/2 连接上。
-	tr := &transport.Server{Addr: c.listen, CertFile: c.cert, KeyFile: c.key, Dcz2: c.dcz2}
+	tr := &transport.Server{
+		Addr: c.listen, CertFile: c.cert, KeyFile: c.key,
+		Dcz2: c.dcz2, ProxyProtocol: c.proxyProtocol,
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 

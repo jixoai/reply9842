@@ -248,3 +248,58 @@ location / {
 ```
 
 **不要**在反代层再压缩响应——隧道内已经用 zstd 压过，重复压缩会浪费 CPU。
+
+## 隧道与站点共用 443（ALPN 分流）
+
+场景：出口代理只放行 443（机场节点常见），但同一台机器上 443 已经被站点占用。
+直接把隧道塞进 `location` 是不行的——隧道是原始 TLS 连接，只能做 L4 分流。
+
+nginx 1.23.4+ 可用 `$ssl_preread_alpn_protocols` 按 ALPN 分流，**不需要新域名、
+不需要新证书**（隧道与站点共用同一张证书）：
+
+```nginx
+stream {
+    map $ssl_preread_alpn_protocols $backend {
+        ~*reply9842  127.0.0.1:28443;   # 隧道：relay-server 自己终结 TLS
+        default      127.0.0.1:18443;   # 其他：本机站点
+    }
+    server {
+        listen 443;
+        ssl_preread on;
+        proxy_protocol on;
+        proxy_pass $backend;
+        proxy_connect_timeout 5s;
+        proxy_timeout 1h;               # 隧道是长连接，默认 10m 会掐掉闲置连接
+    }
+}
+
+http {
+    # 原来 listen 443 ssl; 的站点全部改成：
+    server {
+        listen 127.0.0.1:18443 ssl proxy_protocol;
+        set_real_ip_from 127.0.0.1;
+        real_ip_header proxy_protocol;
+        # ... 其余不变
+    }
+}
+```
+
+要点：
+
+- relay-server 必须加 `-proxy-protocol`。`proxy_protocol` 是 nginx 的 **server 级**
+  指令，无法只对 http 分支生效；隧道分支收到同样的头，服务端要先剥掉再握手。
+- http 站点的真实客户端 IP 只能靠 PROXY 头传递。漏了这一步，`$remote_addr`
+  会变成 127.0.0.1，按 IP 分作用域的上游（如 magpie 的字典缓存）会被所有用户共享。
+- 校验顺序：`nginx -t` → 平滑 `nginx -s reload` → 逐个域名验 HTTPS 状态码 →
+  用隧道客户端探测 `server:443`（应显示「隧道 v2（dcz2）」）→ 从站外看 access log
+  里的 `$remote_addr` 是不是真实公网 IP。
+
+回滚（改配置前先 `cp -a /etc/edge /opt/edge-backup-<ts>`）：
+
+```bash
+sudo cp -a /opt/edge-backup-<ts>/. /etc/edge/
+sudo docker exec edge nginx -t && sudo docker exec edge nginx -s reload
+```
+
+`-proxy-protocol` 可以留着（直连客户端不发头，行为不变），也可以从 unit 里去掉。
+

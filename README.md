@@ -169,7 +169,7 @@ go build -o relay-cli ./cmd/cli
 代理对 `28443` 这类非标端口没有正确规则，TLS 握手会被中途切断，表现为
 `tcp tls: EOF` 或 `quic ... no application protocol`——看起来像服务端崩了。
 
-两条解法，任选其一：
+三条解法，任选其一：
 
 1. 在代理里把服务器 IP 加进**直连规则**（推荐）
 2. 加 `-local-addr <本机网卡 IP>` 绑定出站源地址，让内核直接走物理网卡：
@@ -178,6 +178,53 @@ go build -o relay-cli ./cmd/cli
 ipconfig getifaddr en0          # macOS 取网卡 IP
 ./relay-cli -local-addr 192.168.1.106 ...
 ```
+
+3. 如果代理**只放行 443**（机场节点常见），让隧道也走 443 —— 见下节
+   「让隧道走 443」。
+
+#### 让隧道走 443（机场只放行 443 时）
+
+很多机场节点**只放行 443**：`CONNECT host:28443` 会被直接掐断（实测 28443 /
+8443 / 2053 全在 CONNECT 阶段 `SSL_ERROR_SYSCALL`，而 443 正常）。这时把隧道
+挂到站点共用的 443 上，用 **ALPN** 和普通 HTTPS 分流——不需要新域名，也不需要
+新证书：
+
+```nginx
+stream {
+    map $ssl_preread_alpn_protocols $backend {
+        ~*reply9842  127.0.0.1:28443;   # 隧道：relay-server 自己终结 TLS
+        default      127.0.0.1:18443;   # 其他：本机 http 站点（ssl + proxy_protocol）
+    }
+    server {
+        listen 443;
+        ssl_preread on;
+        proxy_protocol on;
+        proxy_pass $backend;
+        proxy_timeout 1h;               # 隧道是长连接
+    }
+}
+```
+
+配套改动：
+
+- 原 `listen 443 ssl;` 的站点全部改成
+  `listen 127.0.0.1:18443 ssl proxy_protocol;`，并在该 server 里加
+  `set_real_ip_from 127.0.0.1; real_ip_header proxy_protocol;`
+- relay-server 必须加 `-proxy-protocol`：`proxy_protocol` 是 nginx 的 server 级
+  指令，隧道分支也会被加上这个头，服务端要先剥掉才能握手。直连 28443 的客户端
+  不发这个头，行为完全不变。
+
+为什么按 ALPN 而不是 SNI：隧道与站点复用同一张 `magpie.aiweb.xin` 证书，按 SNI
+分反而要额外签一张证书；而客户端的 ALPN 列表（`reply9842/2`、`reply9842/1`）
+本来就是协议声明，`$ssl_preread_alpn_protocols` 是零 RTT 的判据。
+
+为什么 http 站点必须迁到回环：同一个 nginx 实例里 stream 和 http 不能同时
+`listen 443`。迁走后真实客户端 IP 只能靠 PROXY 头传递——magpie 的字典作用域按
+IP 划分，丢了源 IP 会让所有用户共用一个作用域。
+
+客户端只需把该线路的 `server` 写成 `magpie.aiweb.xin:443`，`transport` 用 `tcp`
+（QUIC 跑在 UDP 上，HTTP CONNECT / SOCKS5 都没有标准承载方式）。
+
 
 ### 客户端参数
 
@@ -203,6 +250,7 @@ ipconfig getifaddr en0          # macOS 取网卡 IP
 | 参数 | 默认 | 说明 |
 |---|---|---|
 | `-listen` | `0.0.0.0:28443` | 隧道监听（QUIC + TCP 同端口）|
+| `-proxy-protocol` | `false` | 剥掉连接开头的 PROXY protocol v1 头。前置 nginx stream（`proxy_protocol on`）时必须打开；直连客户端不受影响（见「让隧道走 443」）|
 | `-upstream` | `http://127.0.0.1:3425,http://127.0.0.1:3426` | 上游 base URL；逗号分隔多个候选，按序拨号、第一个连通的生效（适配蓝绿双槽轮转）|
 | `-uphost` | `magpie.aiweb.xin` | 转发时覆盖的 Host 头（等价于 `-header 'Host: …'`）|
 | `-header` | 空 | 转发到上游时附加/覆盖的请求头，可重复：`-header 'Host: x' -header 'X-Foo: bar'` |
@@ -277,7 +325,8 @@ SITE_SHOTS_DIR=/tmp/site go test ./cmd/gui -run TestSiteShots -v
 代理软件的 TUN 全局模式会接管整个 IPv4 路由（macOS 实测
 `route get <服务器IP>` → `198.18.0.1 / utun5`），连隧道服务器的包也被导进代理；
 代理对 28443 这类非标端口没有正确规则，TLS 被切断——客户端只看到
-`tcp tls: EOF`。`direct` 与 `relay` 线路都会自动探测物理网卡 IP
+`tcp tls: EOF`。若代理只放行 443，可让隧道也走 443（见「让隧道走 443」）。
+`direct` 与 `relay` 线路都会自动探测物理网卡 IP
 （跳过 utun/tun/docker/vmnet…）并绑成出站源地址来绕过它；探测失败或绑定后
 连不上时会退回系统路由一次。`proxy` 线路不绑源地址——CONNECT 由代理进程发起，
 绑本机网卡反而会和代理自己的路由选择打架。

@@ -14,7 +14,8 @@
 `-listen`(0.0.0.0:28443) `-upstream`(http://127.0.0.1:3425)
 `-uphost`(magpie.aiweb.xin) `-cert`/`-key`(必填) `-cache-mb`(256)
 `-spool-dir`(/var/lib/reply9842/spool) `-tmp-mb`(512) `-idem-mb`(2048)
-`-upstream-timeout`(10m) `-log` `-stats` `-health-addr`(空) `-health-probe`(false)。
+`-upstream-timeout`(10m) `-log` `-stats` `-health-addr`(空) `-health-probe`(false)
+`-dcz2`(true) `-proxy-protocol`(false)。
 
 缺 `-cert` / `-key` 必须启动即失败（`log.Fatalf`），不得降级为明文监听。
 
@@ -31,6 +32,38 @@
 - **WHEN** 未指定 `-log`
 - **THEN** 默认写 `~/.reply9842/server-<date>.jsonl`，统计写同目录
   `server-stats.json`
+
+### Requirement: PROXY protocol v1 前置兼容
+
+服务端 SHALL 提供 `-proxy-protocol`（默认 `false`）。开启后每条 TCP 连接先嗅探
+首 6 字节：等于 `PROXY ` 时消费掉整行（≤107 字节、CRLF 结尾、字段数按协议族校验）
+再进入 TLS 握手；不匹配则一字节不动。QUIC 侧不经过此逻辑。
+
+动机：把隧道搬到站点共用的 443 必须由 nginx stream 按 ALPN 分流，而
+`proxy_protocol` 是 nginx 的 **server 级**指令，隧道分支也会被加上这个头；
+服务端不先剥掉，TLS 握手只会报 `first record does not look like a TLS handshake`。
+
+握手 SHALL 显式执行后再读 `ConnectionState().NegotiatedProtocol`——懒握手时
+该字段恒为空，服务端会把所有连接记成「未协商 ALPN」。
+
+落地证据：`internal/transport/tunnel.go`（`proxyProtoConn`、`stripProxyV1`、
+`handshakeTimeout`）、`cmd/server/main.go`（flag 与 `transport.Server.ProxyProtocol`）、
+`internal/transport/proxyproto_test.go`。
+
+#### Scenario: 直连客户端不受影响
+
+- **WHEN** 开启 `-proxy-protocol`，客户端直接连 28443 且不发 PROXY 头
+- **THEN** 握手与请求行为与关闭时完全一致（TLS ClientHello 首字节 0x16，不会误判）
+
+#### Scenario: 前置 nginx 发头
+
+- **WHEN** nginx stream 配置 `proxy_protocol on`，把连接转发到 28443
+- **THEN** 服务端剥掉头部后握手成功，ALPN 协商结果与直连一致（v2 或 v1）
+
+#### Scenario: 忘记开开关
+
+- **WHEN** nginx 发了 PROXY 头但服务端没开 `-proxy-protocol`
+- **THEN** 握手必然失败（客户端看到 `tcp tls: EOF`），而不是静默连到错误的上游
 
 ### Requirement: 上游必须是同机回环地址
 

@@ -33,6 +33,15 @@ import (
 
 // startProtoServer 起一个 Server（QUIC+TCP 同端口），ALPN 接受列表按 dcz2 决定。
 func startProtoServer(t *testing.T, dcz2 bool) (addr string, stop func()) {
+	return startProtoServerCfg(t, Server{Dcz2: dcz2}, func(a Accept) {
+		// 只读一帧就关：测试进程不需要连接池语义
+		defer a.Conn.Close()
+		_, _ = a.Conn.Recv()
+	})
+}
+
+// startProtoServerCfg 同 startProtoServer，但由调用方决定每条连接怎么处理。
+func startProtoServerCfg(t *testing.T, srv Server, handle func(Accept)) (addr string, stop func()) {
 	t.Helper()
 	dir := t.TempDir()
 	certFile := filepath.Join(dir, "c.pem")
@@ -77,7 +86,7 @@ func startProtoServer(t *testing.T, dcz2 bool) (addr string, stop func()) {
 	l.Close()
 
 	ctx, cancel := context.WithCancel(context.Background())
-	srv := &Server{Addr: addr, CertFile: certFile, KeyFile: keyFile, Dcz2: dcz2}
+	srv.Addr, srv.CertFile, srv.KeyFile = addr, certFile, keyFile
 	accepts, err := srv.Listen(ctx)
 	if err != nil {
 		cancel()
@@ -85,11 +94,7 @@ func startProtoServer(t *testing.T, dcz2 bool) (addr string, stop func()) {
 	}
 	go func() {
 		for a := range accepts {
-			// 只读一帧就关：测试进程不需要连接池语义
-			go func(a Accept) {
-				defer a.Conn.Close()
-				_, _ = a.Conn.Recv()
-			}(a)
+			go handle(a)
 		}
 	}()
 	time.Sleep(100 * time.Millisecond) // 让两个 listener 都就绪

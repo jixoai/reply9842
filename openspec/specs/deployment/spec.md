@@ -115,6 +115,32 @@
 - **WHEN** 前面挂了 nginx 且未关 `proxy_buffering`
 - **THEN** 客户端看到的是一段一段跳（甚至憋到结束），文档要求显式 `off`
 
+### Requirement: 隧道与站点共用 443 的 ALPN 分流
+
+文档 SHALL 给出按 `$ssl_preread_alpn_protocols` 分流的 nginx 配置：
+`~*reply9842` → relay-server，`default` → 回环 18443 上的站点；两条分支都
+`proxy_protocol on`；站点侧改成 `listen 127.0.0.1:18443 ssl proxy_protocol`
+并加 `set_real_ip_from 127.0.0.1` / `real_ip_header proxy_protocol`。
+relay-server 同时必须加 `-proxy-protocol`。
+
+文档必须说明三件事：为什么按 ALPN 而不是 SNI（隧道与站点共用同一张证书，
+SNI 分要多签一张）；为什么必须传真实 IP（按 IP 分作用域的上游，丢源 IP 会让
+所有用户共用一个作用域）；以及备份与回滚命令。
+
+落地证据：`DEPLOY.md` 的「隧道与站点共用 443（ALPN 分流）」章节、`README.md`
+的「让隧道走 443」。
+
+#### Scenario: 机场只放行 443
+
+- **WHEN** 出口代理只允许 443，且该端口已被同一台机器的站点占用
+- **THEN** 客户端把该线路写成 `server: host:443`、`transport=tcp` 后，探测显示
+  「隧道 v2（dcz2）」，普通浏览器访问同域名仍落到站点
+
+#### Scenario: 丢真实 IP
+
+- **WHEN** 站点迁到回环后漏配 `real_ip_header proxy_protocol`
+- **THEN** `$remote_addr` 恒为 127.0.0.1，按 IP 分作用域的缓存被所有用户共享
+
 ### Requirement: 官网站点用 GitHub Pages 发布
 
 `site/` SHALL 在 `site/**` 或 `.github/workflows/pages.yml` 变更时自动部署到 GitHub Pages，

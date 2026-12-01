@@ -14,12 +14,15 @@
 package transport
 
 import (
+	"bufio"
 	"context"
 	"crypto/tls"
 	"errors"
 	"fmt"
 	"io"
 	"net"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -510,6 +513,20 @@ type Server struct {
 	// 对外宣称支持 dcz2，然后每个新客户端的请求都死在未知编码上。
 	Dcz2 bool
 
+	// ProxyProtocol 表示本端前面还有一层按连接注入 PROXY protocol v1 头的
+	// L4 代理（典型：nginx stream + `proxy_protocol on`）。
+	//
+	// 开启后每条 TCP 连接先嗅探 6 字节：是 "PROXY " 就消费掉整行再握手，
+	// 否则原样交给 TLS。TLS ClientHello 首字节固定 0x16，与 "PROXY " 不可能
+	// 冲突，所以直连客户端（含 QUIC 侧）行为完全不变。关闭时不做任何嗅探。
+	//
+	// 为什么需要它：把隧道搬上 443 必须让 nginx stream 按 ALPN 分流，而
+	// nginx 一旦对 http 站点关掉 `listen 443 ssl`、改由 stream 转发，就必须
+	// 用 proxy_protocol 传真实客户端 IP（magpie 的字典作用域按 IP 划分，
+	// 丢了源 IP 会让所有用户共用一个作用域）。proxy_protocol 是 server 级
+	// 指令，无法只对 http 分支生效，所以隧道分支也得能吃下这个头。
+	ProxyProtocol bool
+
 	tlsCfg *tls.Config
 }
 
@@ -583,38 +600,45 @@ func (s *Server) Listen(ctx context.Context) (<-chan Accept, error) {
 	}()
 
 	// TCP+TLS
-	tln, err := tls.Listen("tcp", s.Addr, s.tlsCfg)
+	tln, err := net.Listen("tcp", s.Addr)
 	if err != nil {
 		ln.Close()
 		return nil, fmt.Errorf("tcp listen: %w", err)
 	}
 	go func() {
 		for {
-			tc, err := tln.Accept()
+			rc, err := tln.Accept()
 			if err != nil {
 				return
 			}
-			go func(c net.Conn) {
-				// 协商结果从 TLS 状态取（tls.Listen 交出来的都是 *tls.Conn；
-				// 用带 ok 的断言而不是裸断言：拿不到就当 v1，不让类型意外变成 panic）
-				proto := ""
-				if tc, ok := c.(*tls.Conn); ok {
-					proto = tc.ConnectionState().NegotiatedProtocol
+			go func(rc net.Conn) {
+				if s.ProxyProtocol {
+					rc = &proxyProtoConn{Conn: rc, br: bufio.NewReaderSize(rc, 4096)}
 				}
+				// 必须显式握手后再读 ConnectionState：tls.Server 返回的 conn
+				// 在握手前 NegotiatedProtocol 恒为 ""，懒握手会让服务端永远
+				// 记成「未协商 ALPN」。握手有超时，慢连接只占自己的 goroutine。
+				tc := tls.Server(rc, s.tlsCfg)
+				_ = tc.SetDeadline(time.Now().Add(handshakeTimeout))
+				if err := tc.Handshake(); err != nil {
+					tc.Close()
+					return
+				}
+				_ = tc.SetDeadline(time.Time{})
 				// 与 QUIC 侧对称：用 send/recv 闭包封装，避免半包写入
 				cc := &Conn{
 					kind:    KindTCP,
-					proto:   proto,
-					send:    func(b []byte) error { return writeAll(c, b) },
-					recv:    func() ([]byte, error) { return readFrame(c) },
-					closeFn: c.Close,
+					proto:   tc.ConnectionState().NegotiatedProtocol,
+					send:    func(b []byte) error { return writeAll(tc, b) },
+					recv:    func() ([]byte, error) { return readFrame(tc) },
+					closeFn: tc.Close,
 				}
 				select {
 				case out <- Accept{Kind: KindTCP, Conn: cc}:
 				case <-ctx.Done():
-					c.Close()
+					tc.Close()
 				}
-			}(tc)
+			}(rc)
 		}
 	}()
 
@@ -625,6 +649,85 @@ func (s *Server) Listen(ctx context.Context) (<-chan Accept, error) {
 	}()
 
 	return out, nil
+}
+
+// ---- PROXY protocol v1 ----
+
+const (
+	// handshakeTimeout 单条 TCP 连接完成 TLS 握手的上限（含读 PROXY 头）。
+	handshakeTimeout = 10 * time.Second
+	// proxyV1Max 是 v1 规范的单行上限（含结尾 CRLF）。
+	proxyV1Max = 107
+	// proxyV1Magic 是 v1 头的前缀；TLS ClientHello 以 0x16 开头，不会撞上。
+	proxyV1Magic = "PROXY "
+)
+
+// proxyProtoConn 在交给 TLS 之前剥掉 PROXY protocol v1 头。
+//
+// 剥离做成惰性（首次 Read 时一次）：crypto/tls 的握手正是从 Read 起手，
+// 因此无需在 Accept 循环里串行读头，也不会改握手超时语义。
+type proxyProtoConn struct {
+	net.Conn
+	br   *bufio.Reader
+	once sync.Once
+	err  error
+}
+
+func (c *proxyProtoConn) Read(p []byte) (int, error) {
+	c.once.Do(func() { c.err = stripProxyV1(c.br) })
+	if c.err != nil {
+		return 0, c.err
+	}
+	return c.br.Read(p)
+}
+
+// stripProxyV1 若流以 "PROXY " 开头则消费掉一整行，否则一个字节都不动。
+//
+// 只认 v1 文本头：nginx stream 的 proxy_protocol 发的就是 v1。宁可在这里
+// 报错也不要放过去——放过去的表现是 TLS 握手报 "first record does not look
+// like a TLS handshake"，排查时完全看不出是 PROXY 头格式问题。
+func stripProxyV1(br *bufio.Reader) error {
+	head, err := br.Peek(len(proxyV1Magic))
+	if err != nil {
+		// 连 6 字节都读不满：不是 PROXY 头，把真正的错误留给 TLS 握手
+		return nil
+	}
+	if string(head) != proxyV1Magic {
+		return nil
+	}
+	var line []byte
+	for len(line) < proxyV1Max {
+		b, err := br.ReadByte()
+		if err != nil {
+			return fmt.Errorf("proxy protocol: 读头失败: %w", err)
+		}
+		line = append(line, b)
+		if b == '\n' {
+			break
+		}
+	}
+	if len(line) == 0 || line[len(line)-1] != '\n' {
+		return fmt.Errorf("proxy protocol: 头超过 %d 字节仍未结束", proxyV1Max)
+	}
+	if len(line) < 2 || line[len(line)-2] != '\r' {
+		return errors.New("proxy protocol: 头未以 CRLF 结束")
+	}
+	text := string(line[:len(line)-2])
+	fields := strings.Fields(text)
+	if len(fields) < 2 || fields[0] != "PROXY" {
+		return fmt.Errorf("proxy protocol: 非法头 %q", text)
+	}
+	switch fields[1] {
+	case "TCP4", "TCP6":
+		if len(fields) != 6 {
+			return fmt.Errorf("proxy protocol: %s 头应为 6 个字段，实际 %d", fields[1], len(fields))
+		}
+	case "UNKNOWN":
+		// 规范允许 UNKNOWN 后面跟任意内容，直接忽略
+	default:
+		return fmt.Errorf("proxy protocol: 未知协议族 %q", fields[1])
+	}
+	return nil
 }
 
 // readFrame 读一个长度前缀帧（4 字节大端长度 + payload）

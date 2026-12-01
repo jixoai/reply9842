@@ -80,6 +80,11 @@ serve 参数:
 // newServeFlags 注册 serve 的全部 flag（默认值取自 relayclient 的常量）
 func newServeFlags(c *relayclient.Config) *flag.FlagSet {
 	c.Normalize()
+	// Normalize 会顺手把单值字段合成成一条线路；这里只是为了拿标量默认值，
+	// 必须清掉。否则解析完 -server/-transport 后再 Normalize 时线路已经非空，
+	// normalizeRoutes 会认定「用户显式给了线路」而不再继承新值——表现就是
+	// -transport tcp 被静默忽略、仍按 auto 走 QUIC。
+	c.Routes = nil
 	fs := flag.NewFlagSet("serve", flag.ExitOnError)
 	fs.StringVar(&c.Listen, "listen", c.Listen, "本地 HTTP 监听")
 	fs.StringVar(&c.Server, "server", c.Server, "relay-server 地址 host:port")
