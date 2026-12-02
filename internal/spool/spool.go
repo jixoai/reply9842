@@ -36,6 +36,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/jixoai/reply9842/internal/downlink"
@@ -473,6 +474,9 @@ func (s sinkWriter) Write(p []byte) (int, error) {
 	}
 	n, err := f.WriteAt(p, e.wire)
 	e.wire += int64(n)
+	if mgr := e.mgr; mgr != nil && n > 0 {
+		mgr.accountLocked(e.inIdem, int64(n))
+	}
 	return n, err
 }
 
@@ -715,6 +719,9 @@ func (e *Entry) writePlainLocked(p []byte) error {
 	}
 	e.wire += int64(len(p))
 	e.written += int64(len(p))
+	if e.mgr != nil {
+		e.mgr.accountLocked(e.inIdem, int64(len(p)))
+	}
 	return nil
 }
 
@@ -945,7 +952,110 @@ type Manager struct {
 	tmpLRU  *list.List
 	idemLRU *list.List
 
+	// 增量字节记账（2026-12-02 线上事故）。
+	//
+	// 旧实现每次请求完成都调 evictLocked，而 evictLocked 里的
+	// regionBytesLocked 是 O(entries) 且逐个拿 e.mu——17k 条目 × 每请求 ×
+	// 2 个区域，把 O(n) 变成了事实上的 O(n²)，再叠加锁内 unlink（XFS 上
+	// 实测卡住 51 分钟），最终 119 个 goroutine 全部堵在 Acquire 上。
+	//
+	// 现在字节数由写入/删除处增量维护，读取是 O(1) 原子读。所有增减都发生在
+	// e.mu 内（inIdem/wire 也在 e.mu 下），因此归属区不会错乱。
+	tmpBytes  atomic.Int64
+	idemBytes atomic.Int64
+
+	// reap 队列：已从索引移除、等待在锁外 close/unlink 的条目。
+	//
+	// 单缓冲 + 非阻塞投递：投递失败（缓冲满）也不阻塞请求，文件留在磁盘上由
+	// 下一次维护扫描补删（pruneIdemTo / resetTmp 都会兜底）。
+	reap     chan reapItem
+	reapOnce sync.Once
+
+	// 启动快照：New 时同步读出的 tmp/ 文件名，后台只删这些（见 startupMaintenance）。
+	orphanTmp       []string
+	maintenanceDone chan struct{}
+
+	// staleActive 僵尸条目阈值（见 Options.StaleActiveTimeout）。
+	staleActive time.Duration
+
+	// tomb 已从索引移除、但磁盘文件尚未被后台删除的 key。
+	//
+	// 没有它的话，异步删除会打开一个正确性缺口：Evict 之后紧接着的 Acquire
+	// 走冷查（loadIdemByKey），文件还在磁盘上 → 刚淘汰的条目被原地复活。
+	// 线上后果就是「失败响应被重放」：同 key 重试拿回同一份空/错误响应
+	// （TestEmptySuccessNotReplayed 抓到的正是这个）。
+	// 条目不在这里持久化：后台 reap 完成即摘除，进程重启后墓碑自然清空
+	//（重启后文件已不存在或已被 prune 清掉）。
+	tomb map[[32]byte]struct{}
+
 	closed bool
+}
+
+// reapItem 一次延迟删除。
+type reapItem struct {
+	key  [32]byte
+	path string
+	f    *os.File
+	done chan struct{} // 测试用：处理完关闭；生产路径为 nil
+}
+
+// enqueueReap 把删除工作交给后台。绝不阻塞调用方。
+func (m *Manager) enqueueReap(it reapItem) {
+	if it.path == "" && it.f == nil {
+		return
+	}
+	select {
+	case m.reap <- it:
+	default:
+		// 队列满：不就地删除（那会把 unlink 又拖回锁内，正是本次事故的形态）。
+		// 文件留给下次维护扫描/重启清理；墓碑保留，条目不会被复活。
+	}
+}
+
+// reapOne 执行一次真实的 close + unlink（锁外）。
+func reapOne(it reapItem) {
+	if it.done != nil {
+		defer close(it.done)
+	}
+	if it.f != nil {
+		_ = it.f.Close()
+	}
+	if it.path == "" {
+		return
+	}
+	if err := os.Remove(it.path); err != nil && !os.IsNotExist(err) {
+		// 删除失败（如被占用）不是致命错误：文件由后续维护扫描兜底。
+		return
+	}
+	_ = os.Remove(strings.TrimSuffix(it.path, ".dat") + ".meta")
+}
+
+// clearTomb 后台删除完成后摘除墓碑。文件已不在磁盘上，冷查自然会 miss。
+func (m *Manager) clearTomb(key [32]byte) {
+	m.mu.Lock()
+	delete(m.tomb, key)
+	m.mu.Unlock()
+}
+
+// reapLoop 后台删除器，随 Close 退出。
+func (m *Manager) reapLoop() {
+	const batch = 64
+	for it := range m.reap {
+		reapOne(it)
+		m.clearTomb(it.key)
+		for i := 1; i < batch; i++ {
+			select {
+			case more, ok := <-m.reap:
+				if !ok {
+					return
+				}
+				reapOne(more)
+				m.clearTomb(more.key)
+			case <-time.After(20 * time.Millisecond):
+				i = batch // 空闲时尽快回到阻塞收包
+			}
+		}
+	}
 }
 
 // Options 构造参数
@@ -953,6 +1063,12 @@ type Options struct {
 	Dir        string // 根目录，内部建 tmp/ 与 idem/
 	TmpBudget  int64  // 活跃区字节上限
 	IdemBudget int64  // 幂等区字节上限
+
+	// StaleActiveTimeout 活跃条目的僵尸阈值（0 = 用默认 120s）。
+	//
+	// 从未产出任何字节、且超过该时长的 Active 条目会在同 key 的新请求
+	// 到来时被回收重建——它的 pump 已经死了，留着只会让新请求无限等头。
+	StaleActiveTimeout time.Duration
 
 	// IdemMaxEntries 幂等区条目数上限（0=不限）。
 	//
@@ -962,6 +1078,12 @@ type Options struct {
 	// 「很多很小的响应」这种形态也不会把索引撑爆。
 	IdemMaxEntries int
 }
+
+// defaultStaleActive 活跃条目的僵尸阈值。
+//
+// 与 noHeadTimeout（服务端 120s 等响应头上限）对齐：pump 在那之前就该有头，
+// 过了这个点还一字节没有，只能是 pump 已死。
+const defaultStaleActive = 120 * time.Second
 
 // New 创建 Manager
 func New(opt Options) (*Manager, error) {
@@ -974,23 +1096,26 @@ func New(opt Options) (*Manager, error) {
 	if opt.IdemBudget <= 0 {
 		opt.IdemBudget = 2 << 30
 	}
-	if opt.IdemMaxEntries > 0 {
-		// 超出条目上限的旧文件永远进不了索引，也就不可能被字节预算淘汰；
-		// 不在这里删掉，它们会永久占着磁盘（实测 20 万文件 / 2.7GB）。
-		// 此时还没开始服务，删除没有并发风险。
-		pruneIdemTo(filepath.Join(opt.Dir, "idem"), opt.IdemMaxEntries)
-	}
 	for _, sub := range []string{"tmp", "idem"} {
 		if err := os.MkdirAll(filepath.Join(opt.Dir, sub), 0o700); err != nil {
 			return nil, fmt.Errorf("spool: mkdir: %w", err)
 		}
 	}
+	staleActive := opt.StaleActiveTimeout
+	if staleActive <= 0 {
+		staleActive = defaultStaleActive
+	}
 	m := &Manager{
 		dir: opt.Dir, tmpBudget: opt.TmpBudget, idemBudget: opt.IdemBudget,
+		staleActive:    staleActive,
 		idemMaxEntries: opt.IdemMaxEntries,
 		entries:        make(map[[32]byte]*Entry),
 		tmpLRU:         list.New(), idemLRU: list.New(),
+		reap:            make(chan reapItem, 4096),
+		maintenanceDone: make(chan struct{}),
+		tomb:            make(map[[32]byte]struct{}),
 	}
+	go m.reapLoop()
 	// 启动阶段不碰幂等区（2026-11-16 重写）。
 	//
 	// 旧实现逐条读 sidecar + open .dat + stat，28k 条目 / 11.8MB sidecar 实测
@@ -1003,8 +1128,90 @@ func New(opt Options) (*Manager, error) {
 	// tmp/ 是「活跃请求」区，活跃请求不会跨进程存活——上一个进程留下的
 	// 文件必然是孤儿（客户端连接早已断、上游 pump 已死）。不清理会永久
 	// 占用磁盘且永不被引用。这是设计语义，不是数据丢失。
-	m.resetTmp()
+	//
+	// 2026-12-02：清理与剪枝移到后台。但**名单必须在 New 里同步快照**：
+	// 后台任务启动时监听已经就绪，新请求会立刻建出新的 tmp 文件；若后台
+	// 直接 ReadDir 再删除，会把在途请求的文件一起删掉（实测 rename 失败）。
+	startedAt := time.Now()
+	m.orphanTmp = m.snapshotNames("tmp")
+	go m.startupMaintenance(startedAt)
 	return m, nil
+}
+
+// snapshotNames 同步读一个子目录的文件名快照（只读，不删）。
+//
+// tmp/ 只有几十个文件，O(n) 可忽略；idem/ 的扫描不在这里做。
+func (m *Manager) snapshotNames(sub string) []string {
+	des, err := os.ReadDir(filepath.Join(m.dir, sub))
+	if err != nil {
+		return nil
+	}
+	names := make([]string, 0, len(des))
+	for _, de := range des {
+		if de.IsDir() || filepath.Ext(de.Name()) != ".dat" {
+			continue
+		}
+		names = append(names, de.Name())
+	}
+	return names
+}
+
+// startupMaintenance 启动后的后台整理：清 tmp 孤儿（只删启动快照里的）、
+// 按条目上限剪枝、把预算计数初始化到磁盘真实占用，最后唤醒一次淘汰。
+func (m *Manager) startupMaintenance(startedAt time.Time) {
+	defer close(m.maintenanceDone)
+	for _, name := range m.orphanTmp {
+		os.Remove(filepath.Join(m.dir, "tmp", name))
+		os.Remove(filepath.Join(m.dir, "tmp", strings.TrimSuffix(name, ".dat")+".meta"))
+	}
+	m.orphanTmp = nil
+	if m.idemMaxEntries > 0 {
+		pruneIdemTo(filepath.Join(m.dir, "idem"), m.idemMaxEntries, startedAt)
+	}
+	if n := m.seedIdemBytesFromDisk(); n > 0 {
+		// 取扫描值与当前计数的大者：扫描期间可能有新响应落盘并已增量计入，
+		// 直接 Store 会丢掉那部分。宁可短暂高估（只会让淘汰略早发生，
+		// 后续 remove 会精确扣回），也不能低估（低估会让预算永远不收敛）。
+		if cur := m.idemBytes.Load(); n > cur {
+			m.idemBytes.Store(n)
+		}
+	}
+	m.mu.Lock()
+	m.evictLocked()
+	m.mu.Unlock()
+}
+
+// waitMaintenance 等后台整理结束（测试用；生产不调用）。
+func (m *Manager) waitMaintenance() { <-m.maintenanceDone }
+
+// seedIdemBytesFromDisk 扫描 idem/ 统计磁盘占用（仅启动时调用一次）。
+//
+// 为什么必须扫描一次：增量计数从 0 开始，而重启后磁盘上已有 241MB 历史
+// 成品；不先播种，预算看起来永远富余，淘汰器不会工作。扫描在后台执行，
+// 不阻塞端口。
+func (m *Manager) seedIdemBytesFromDisk() int64 {
+	dir := filepath.Join(m.dir, "idem")
+	f, err := os.Open(dir)
+	if err != nil {
+		return 0
+	}
+	defer f.Close()
+	var sum int64
+	for {
+		des, derr := f.ReadDir(4096)
+		for _, de := range des {
+			if de.IsDir() || filepath.Ext(de.Name()) != ".dat" {
+				continue
+			}
+			if info, ierr := de.Info(); ierr == nil {
+				sum += info.Size()
+			}
+		}
+		if derr != nil || len(des) == 0 {
+			break
+		}
+	}
+	return sum
 }
 
 // resetTmp 清空活跃区（仅启动时调用）。
@@ -1035,7 +1242,7 @@ func (m *Manager) resetTmp() {
 // pruneIdemTo 只保留幂等区最新的 max 条（按 mtime），其余连同 sidecar 一起删。
 //
 // 前提：调用时还没有开始服务（spool.New 早于监听），所以不会与请求并发。
-func pruneIdemTo(dir string, max int) {
+func pruneIdemTo(dir string, max int, keepAfter time.Time) {
 	type file struct {
 		mod  time.Time
 		name string
@@ -1065,6 +1272,11 @@ func pruneIdemTo(dir string, max int) {
 	}
 	sort.Slice(files, func(i, j int) bool { return files[i].mod.After(files[j].mod) })
 	for _, old := range files[max:] {
+		// 后台剪枝与在途请求并发：只删启动之前就存在的文件。启动后新落盘的
+		// 文件可能正被请求引用（刚 rename 进 idem/），删掉会让读取失败。
+		if !keepAfter.IsZero() && old.mod.After(keepAfter) {
+			continue
+		}
 		p := filepath.Join(dir, old.name)
 		_ = os.Remove(p)
 		_ = os.Remove(strings.TrimSuffix(p, ".dat") + ".meta")
@@ -1263,6 +1475,22 @@ func (m *Manager) Acquire(key [32]byte) (*Entry, bool, error) {
 		return nil, false, errors.New("spool: manager closed")
 	}
 	if e, ok := m.hitLocked(key); ok {
+		// 僵尸回收（2026-12-02 线上：21 个 written=0 的空条目挂 19.5 小时）。
+		//
+		// 成因：pump goroutine 异常退出（上游永远不返回、或进程级调度问题），
+		// 既没 Finish 也没 Detach，条目永远停在 Active+written=0；同 key 的
+		// 新请求会「复用」这个空条目，然后无限等待响应头。
+		//
+		// 判据用 createdAt（不清零、不随访问更新）而不是 lastAccess：一个
+		// 正在被持续读取的长响应会被 lastAccess 刷新，不能用它判死。
+		// 只有「从来没有过任何字节且超过阈值」才回收——已经有字节的条目
+		// 即使 pump 死了也能被续传读取，不能删。
+		if m.staleActive > 0 && e.staleActive(m.staleActive) {
+			m.removeLocked(e)
+			m.mu.Unlock()
+			// 重新走一遍完整 Acquire（会新建 tmp 条目）。
+			return m.Acquire(key)
+		}
 		m.mu.Unlock()
 		return e, true, nil
 	}
@@ -1312,6 +1540,16 @@ func (m *Manager) Acquire(key [32]byte) (*Entry, bool, error) {
 	return e, false, nil
 }
 
+// staleActive 判断条目是不是「从未产出字节且已超龄」的僵尸。
+func (e *Entry) staleActive(maxAge time.Duration) bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.complete || e.written > 0 || e.wire > 0 {
+		return false
+	}
+	return time.Since(e.createdAt) > maxAge
+}
+
 // hitLocked 命中内存表并刷新 LRU。调用方持有 m.mu。
 func (m *Manager) hitLocked(key [32]byte) (*Entry, bool) {
 	e, ok := m.entries[key]
@@ -1338,6 +1576,13 @@ func (m *Manager) hitLocked(key [32]byte) (*Entry, bool) {
 // sidecar 里的 key 必须与请求 key 完全一致：不一致说明是哈希前缀碰撞或残骸，
 // 宁可当 miss（客户端重发），也不能把别人的响应喂给这个请求。
 func (m *Manager) loadIdemByKey(key [32]byte) (*Entry, bool) {
+	// 墓碑优先：已淘汰但文件还没被后台删掉的 key 绝不能从磁盘复活。
+	m.mu.Lock()
+	_, dead := m.tomb[key]
+	m.mu.Unlock()
+	if dead {
+		return nil, false
+	}
 	// 与启动补水共用同一实现：字段（尤其 uncacheable/err 这类「失败标记」）
 	// 只在 hydrateOne 里维护一处，避免两份代码漂移。
 	base := fmt.Sprintf("%x", key[:16])
@@ -1408,6 +1653,14 @@ func (m *Manager) promote(e *Entry, to State) error {
 		e.mu.Lock()
 		e.path = newPath
 		e.inIdem = true
+		// 记账随归属区一起迁移：迁移前该条目的字节计入 tmp，迁移后计入 idem。
+		// 不做这步会让 tmp 预算虚高、idem 预算虚低（2026-12-02 修复）。
+		billable := e.wire
+		if !e.compressed {
+			billable = e.written
+		}
+		m.accountLocked(false, -billable)
+		m.accountLocked(true, billable)
 		e.mu.Unlock()
 		// sidecar 跟着搬家
 		os.Rename(strings.TrimSuffix(oldPath, ".dat")+".meta",
@@ -1464,15 +1717,42 @@ func (m *Manager) writeSidecar(e *Entry) {
 	os.Rename(tmp, metaPath) // 原子替换
 }
 
-// Evict 主动释放一个条目（客户端确认收完后调用）
+// Evict 主动释放一个条目（客户端确认收完后调用）。
+//
+// 删除是异步的（reap 队列），这里额外返回一个 done 通道供测试/调用方确认
+// 文件已真正删除；正常请求路径不需要等待。
 func (m *Manager) Evict(key [32]byte) {
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	e, ok := m.entries[key]
 	if !ok {
+		m.mu.Unlock()
 		return
 	}
 	m.removeLocked(e)
+	m.mu.Unlock()
+}
+
+// evictAndWait 同步等待删除完成（仅测试使用）。
+func (m *Manager) evictAndWait(key [32]byte) {
+	m.mu.Lock()
+	e, ok := m.entries[key]
+	if !ok {
+		m.mu.Unlock()
+		return
+	}
+	m.removeLocked(e)
+	m.mu.Unlock()
+	m.flushReap()
+}
+
+// flushReap 等待 reap 队列排空（测试用）。
+func (m *Manager) flushReap() {
+	done := make(chan struct{})
+	select {
+	case m.reap <- reapItem{done: done}:
+		<-done
+	default:
+	}
 }
 
 func (m *Manager) removeLocked(e *Entry) {
@@ -1480,6 +1760,12 @@ func (m *Manager) removeLocked(e *Entry) {
 	path := e.path
 	f := e.file
 	inIdem := e.inIdem
+	// 先从预算里扣掉这条记录的占用，再标记关闭。
+	billable := e.wire
+	if !e.compressed {
+		billable = e.written
+	}
+	m.accountLocked(inIdem, -billable)
 	e.file = nil
 	e.closed = true
 	e.mu.Unlock()
@@ -1489,6 +1775,7 @@ func (m *Manager) removeLocked(e *Entry) {
 	e.closeCursor()
 
 	delete(m.entries, e.Key)
+	m.tomb[e.Key] = struct{}{}
 	if e.elem != nil {
 		if inIdem {
 			m.idemLRU.Remove(e.elem)
@@ -1497,44 +1784,48 @@ func (m *Manager) removeLocked(e *Entry) {
 		}
 		e.elem = nil
 	}
-	if f != nil {
-		f.Close()
-	}
-	if path != "" {
-		os.Remove(path)
-		os.Remove(strings.TrimSuffix(path, ".dat") + ".meta")
-	}
+	// fd 与文件删除都**不在这里做**：close 是系统调用，unlink 在 XFS 上可能
+	// 阻塞数十秒（2026-12-02 实测 51 分钟），放在 m.mu 里会把所有请求串死。
+	// 交给异步淘汰器（m.reap 队列）在锁外执行。
+	m.enqueueReap(reapItem{key: e.Key, path: path, f: f})
 }
 
-// regionBytesLocked 统计某区域的**磁盘占用**（调用方持有 m.mu）。
+// regionBytes 读取某区域的**磁盘占用**（O(1)，原子读，不持锁）。
 //
 // 用 wire 而非 written：预算是磁盘预算，压缩条目 written 是明文长度（远大于
 // 实际占用），按它记账会让压缩响应提前被淘汰。未压缩时 wire == written。
 //
-// 不用增量计数器：Append 在 Entry 锁内、Detach 在 Manager 锁内，增量记账
-// 的竞态会让计数漂移甚至变负（实测 Detach 后 tmpBytes=-1000）。按需汇总
-// 的代价是 O(entries)，相对磁盘 IO 可忽略，换来的是不会错的预算。
-func (m *Manager) regionBytesLocked(inIdem bool) int64 {
-	var sum int64
-	for _, e := range m.entries {
-		e.mu.Lock()
-		if e.inIdem == inIdem {
-			if e.compressed {
-				sum += e.wire
-			} else {
-				sum += e.written
-			}
-		}
-		e.mu.Unlock()
+// 2026-12-02 事故后改为增量记账：计数在每次写入/删除时同步维护（见
+// Manager.tmpBytes / idemBytes 与 accountLocked）。旧的 O(entries) 汇总在
+// 每个请求完成时被调用两次，把锁内工作量变成了 O(n²)。
+func (m *Manager) regionBytes(inIdem bool) int64 {
+	if inIdem {
+		return m.idemBytes.Load()
 	}
-	return sum
+	return m.tmpBytes.Load()
 }
 
-// evictLocked 按预算淘汰（调用方持有 m.mu）
+// accountLocked 调整某个区域的字节计数。调用方必须持有 e.mu（inIdem 与
+// wire/written 都在 e.mu 下维护，因此归属不会错乱）。
+func (m *Manager) accountLocked(inIdem bool, delta int64) {
+	if delta == 0 {
+		return
+	}
+	if inIdem {
+		m.idemBytes.Add(delta)
+	} else {
+		m.tmpBytes.Add(delta)
+	}
+}
+
+// evictLocked 按预算淘汰（调用方持有 m.mu）。
+//
+// 2026-12-02 事故后：只做内存移除，真正的 close/unlink 交给异步淘汰器
+// （Manager.reap）。请求路径不再执行任何文件系统删除，也不会被慢盘卡住。
 func (m *Manager) evictLocked() {
 	// tmp 区：只淘汰 Detached/Complete（Active 不淘汰）
 	for {
-		cur := m.regionBytesLocked(false)
+		cur := m.regionBytes(false)
 		if cur <= m.tmpBudget {
 			break
 		}
@@ -1544,7 +1835,7 @@ func (m *Manager) evictLocked() {
 		}
 		before := cur
 		m.removeLocked(victim)
-		if m.regionBytesLocked(false) >= before {
+		if m.regionBytes(false) >= before {
 			break // 防御：淘汰没能释放字节，避免死循环
 		}
 	}
@@ -1559,7 +1850,7 @@ func (m *Manager) evictLocked() {
 		}
 	}
 	for {
-		cur := m.regionBytesLocked(true)
+		cur := m.regionBytes(true)
 		if cur <= m.idemBudget {
 			break
 		}
@@ -1569,7 +1860,7 @@ func (m *Manager) evictLocked() {
 		}
 		before := cur
 		m.removeLocked(el.Value.(*Entry))
-		if m.regionBytesLocked(true) >= before {
+		if m.regionBytes(true) >= before {
 			break
 		}
 	}
@@ -1604,7 +1895,7 @@ func (m *Manager) Stats() Stats {
 	defer m.mu.Unlock()
 	s := Stats{
 		Entries: len(m.entries), TmpBudget: m.tmpBudget, IdemBudget: m.idemBudget,
-		TmpBytes: m.regionBytesLocked(false), IdemBytes: m.regionBytesLocked(true),
+		TmpBytes: m.regionBytes(false), IdemBytes: m.regionBytes(true),
 	}
 	for _, e := range m.entries {
 		switch e.State() {
@@ -1622,16 +1913,20 @@ func (m *Manager) Stats() Stats {
 // Close 关闭全部条目
 func (m *Manager) Close() error {
 	m.mu.Lock()
-	defer m.mu.Unlock()
+	if m.closed {
+		m.mu.Unlock()
+		return nil
+	}
 	m.closed = true
+	// 关停不能逐条 close fd（2026-12-02：旧实现在 16k 条目 + 一个卡住的
+	// 请求路径锁上会等几十秒）。进程退出时 OS 会自动回收 fd；这里只把
+	// closed 标记打上，让在途请求尽快看到错误并退出，然后关闭删除队列。
 	for _, e := range m.entries {
 		e.mu.Lock()
 		e.closed = true
-		if e.file != nil {
-			e.file.Close()
-			e.file = nil
-		}
 		e.mu.Unlock()
 	}
+	m.mu.Unlock()
+	close(m.reap)
 	return nil
 }

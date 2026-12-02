@@ -404,6 +404,8 @@ func TestStartupResetsTmpKeepsIdem(t *testing.T) {
 
 	m2, _ := New(Options{Dir: dir, TmpBudget: 1 << 20, IdemBudget: 1 << 20})
 	defer m2.Close()
+	// tmp 清理在后台执行（启动不被孤儿扫描阻塞）：等它完成再断言。
+	m2.waitMaintenance()
 
 	if ents, _ := os.ReadDir(filepath.Join(dir, "tmp")); len(ents) != 0 {
 		t.Errorf("启动后 tmp/ 应为空，实际 %d 个文件", len(ents))
