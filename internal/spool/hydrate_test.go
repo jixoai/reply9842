@@ -191,6 +191,7 @@ func TestHydrateConvergesBudget(t *testing.T) {
 	// 预算只留得下 ~5 条
 	m2, _ := New(Options{Dir: dir, TmpBudget: 1 << 20, IdemBudget: 20 << 10})
 	defer m2.Close()
+	m2.waitMaintenance()
 	m2.Hydrate(context.Background(), 10, 0)
 
 	m2.mu.Lock()
@@ -199,6 +200,8 @@ func TestHydrateConvergesBudget(t *testing.T) {
 	if live > 8 {
 		t.Fatalf("预算收敛后仍有 %d 条（预算只够 ~5 条）", live)
 	}
+	// 删除是异步的：等 reap 队列排空后再核对磁盘。
+	m2.flushReap()
 	if got := idemCount(t, dir); got != live {
 		t.Fatalf("磁盘条目 %d 与内存表 %d 不一致", got, live)
 	}
@@ -266,6 +269,8 @@ func TestNewPrunesOverCapFiles(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer m2.Close()
+	m2.waitMaintenance()
+	m2.flushReap()
 	if n := idemCount(t, dir); n > 4 {
 		t.Fatalf("启动剪枝后剩 %d 条，上限 4", n)
 	}
