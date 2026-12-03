@@ -1587,19 +1587,45 @@ func (m *Manager) Acquire(key [32]byte) (*Entry, bool, error) {
 		return e, true, nil
 	}
 
+	// 锁内只查表；OpenFile 在锁外（2026-12-04 审计发现）。
+	//
+	// 原来 os.OpenFile 在 m.mu 内 —— 这是**请求路径最热**的位置（每个新请求
+	// 都要建一个 tmp 文件）。三起锁堆积事故的同一根因：锁内做 IO。
+	// 文件创建在锁外做，然后重新拿锁复查是否有人抢先建了同 key（双建则丢弃
+	// 自己那个、复用对方的），保证「一个 key 只有一个 Entry」的不变量。
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	if m.closed {
+		m.mu.Unlock()
 		return nil, false, errors.New("spool: manager closed")
 	}
 	if cur, ok := m.hitLocked(key); ok { // 冷查期间别人刚建
+		m.mu.Unlock()
 		return cur, true, nil
 	}
+	m.mu.Unlock()
 
+	// 锁外创建文件
 	path := filepath.Join(m.dir, "tmp", fmt.Sprintf("%x.dat", key[:16]))
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0o600)
 	if err != nil {
 		return nil, false, fmt.Errorf("spool: create: %w", err)
+	}
+
+	// 重新拿锁提交。若期间有人建了同 key，关闭自己的 fd 并复用对方的
+	//（对方的可能已经在写数据，不能覆盖）。
+	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		_ = f.Close()
+		return nil, false, errors.New("spool: manager closed")
+	}
+	if cur, ok := m.hitLocked(key); ok {
+		m.mu.Unlock()
+		_ = f.Close()
+		// 自己刚创建的空文件会覆盖对方的进度，必须删掉。
+		// 不删也没人引用，但会在 tmp/ 里留垃圾，靠启动快照兜底。
+		_ = os.Remove(path)
+		return cur, true, nil
 	}
 	e := &Entry{
 		Key: key, mgr: m, path: path, file: f,
@@ -1609,6 +1635,7 @@ func (m *Manager) Acquire(key [32]byte) (*Entry, bool, error) {
 	}
 	m.entries[key] = e
 	e.elem = m.tmpLRU.PushFront(e)
+	m.mu.Unlock()
 	return e, false, nil
 }
 
@@ -1865,13 +1892,17 @@ func (m *Manager) writeSidecarOutsideLock(e *Entry) {
 }
 
 // persistHead 记录响应头到 sidecar（重启后可继续按原状态码/头部重放）。
+//
+// 不持 m.mu：writeSidecar 只读 e 的字段（由 e.mu 保护）并写文件，不碰
+// m.mu 保护的任何状态。原实现 `m.mu.Lock(); defer Unlock()` 把
+// os.WriteFile + os.Rename 包在锁内 —— 2026-12-04 锁内 IO 审计发现，
+// 与三起事故同一根因。
 func (m *Manager) persistHead(e *Entry) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
 	m.writeSidecar(e)
 }
 
-// writeSidecar 写出 .meta。调用方必须持有 m.mu。
+// writeSidecar 写出 .meta。**调用方不得持有 m.mu**（它做文件 IO）。
+// 它只依赖 e.mu 保护 e 的字段，与 m.mu 无关。
 func (m *Manager) writeSidecar(e *Entry) {
 	e.mu.Lock()
 	path := e.path
