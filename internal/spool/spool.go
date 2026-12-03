@@ -1846,11 +1846,14 @@ func (m *Manager) removeLocked(e *Entry) {
 	path := e.path
 	f := e.file
 	inIdem := e.inIdem
-	// 先从预算里扣掉这条记录的占用，再标记关闭。
+	// 从预算里扣掉这条记录的占用。
+	//
+	// 必须用 e.wire（磁盘实际占用），不能用 e.written（逻辑明文长度）：
+	// 记账侧（sinkWriter.Write / writePlainLocked）全部按实际落盘字节增减，
+	// 而压缩时 e.written 累加明文长度、e.wire 只随解码器输出增长，两者不等。
+	// 用 written 扣账会扣多或扣少 —— 实测 4 字节 body 的压缩路径残留 4 字节
+	// 记账（TestRemoveIsAsynchronous 偶发失败，2026-12-03）。
 	billable := e.wire
-	if !e.compressed {
-		billable = e.written
-	}
 	m.accountLocked(inIdem, -billable)
 	e.file = nil
 	e.closed = true

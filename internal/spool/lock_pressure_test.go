@@ -57,6 +57,9 @@ func TestConcurrentAcquireFinishUnderCachePressure(t *testing.T) {
 	// 64 个 goroutine 反复 "新请求 → 完成"，每次都触发淘汰。
 	const workers = 64
 	const perWorker = 200
+	// 目的：证明不会永久挂住（旧实现是死锁）。真实文件 IO 的耗时随介质波动，
+	// 所以给一个宽松上限而不是紧阈值（详见下方注释）。
+	deadline := 30 * time.Second
 	var wg sync.WaitGroup
 	errCh := make(chan error, workers*perWorker)
 	start := time.Now()
@@ -87,8 +90,13 @@ func TestConcurrentAcquireFinishUnderCachePressure(t *testing.T) {
 	go func() { wg.Wait(); close(done) }()
 	select {
 	case <-done:
-	case <-time.After(5 * time.Second):
-		t.Fatalf("%d 次 Acquire+Finish 在 5 秒内没完成（旧实现会在这里挂住）", workers*perWorker)
+	case <-time.After(deadline):
+		// 阈值放宽到 30s：这个用例的目的是"不会永久挂住"（旧实现是死锁，
+		// 永远不返回），不是"必须在 5 秒内跑完"。12800 次 Acquire+Finish
+		// 带真实文件 IO，在机械盘/外置盘/CI 并发环境下 5s 会偶发超时
+		// （2026-12-03 仓库迁到外置 PCIe 盘后实测 1/3 概率超时）。
+		t.Fatalf("%d 次 Acquire+Finish 在 %v 内没完成（旧实现会在这里挂住）",
+			workers*perWorker, deadline)
 	}
 	elapsed := time.Since(start)
 	close(errCh)
