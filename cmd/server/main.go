@@ -477,9 +477,33 @@ func (s *server) serveOne(a transport.Accept) (keepAlive bool, err error) {
 // （ReadFrom 的明文语义），所以线上这一层要重新压一遍——每条连接一个
 // 独立的 zstd 流。这样续传天然正确：客户端每次都从 from 明文偏移处开始
 // 收一条全新的流，不需要跨连接保留解压器状态（那是唯一的正确性陷阱）。
-// noHeadTimeout 等响应头的上限。上游 TTFT 实测 20–90 秒（推理模型），
-// 120 秒留出余量，同时保证「没有生产者」的僵尸条目不会把请求挂死。
-const noHeadTimeout = 120 * time.Second
+// 等响应头的上限，按请求体大小分两档（Owner 2026-12-03 定的参数）。
+//
+// 为什么分级：把 server.jsonl 里全部 52 个 504 拉出来统计，请求体**中位数
+// 12MB、最大 23MB**（普通请求才几百 KB）。超大上下文的 TTFT 远超普通请求，
+// 用统一 120s 会把本可成功的大请求提前掐断（0.05% 失败率里大部分是这类）。
+//
+// 分档（Owner 明确要求不要卡 300s）：
+//   - up_raw < 1MB  → 90s（比原 120s 更紧，快速失败，小请求不会这么久）
+//   - up_raw >= 1MB → 180s（给大上下文留足首帧时间）
+//
+// 上限仍然存在，是为了保证「条目存在但没有生产者」的僵尸请求不会永远挂住
+// （见下方 WaitMore 的注释）。
+const (
+	noHeadTimeoutSmall = 90 * time.Second
+	noHeadTimeoutLarge = 180 * time.Second
+	// largeBodyThreshold 1MB：超过这个体量才算"大请求"。取 1MiB 而非 1MB
+	// 是为了与 body 计量的二进制语义一致。
+	largeBodyThreshold = 1 << 20
+)
+
+// noHeadTimeoutFor 按请求体大小选超时档位。
+func noHeadTimeoutFor(upRaw int64) time.Duration {
+	if upRaw >= largeBodyThreshold {
+		return noHeadTimeoutLarge
+	}
+	return noHeadTimeoutSmall
+}
 
 func (s *server) streamToClient(conn *transport.Conn, e *spool.Entry, from int64,
 	start time.Time, rec *stats.Record) int {
@@ -545,10 +569,11 @@ func (s *server) streamToClient(conn *transport.Conn, e *spool.Entry, from int64
 		// 生产者」时会永远阻塞（实测：客户端复用一个 written=0 的幂等键，
 		// 服务端既没有 pump 也没有数据，请求就挂在那里——用户看到的是
 		// 「请求像卡住了」）。到点回 504，让客户端自己重试，比静默挂死好。
-		if time.Since(start) > noHeadTimeout {
-			const slow = "上游 120 秒未返回响应头（上游过载或请求已失效，请重试）"
-			noteErr(slow)
-			s.failWithStatus(conn, 504, slow)
+		if elapsed := time.Since(start); elapsed > noHeadTimeoutFor(rec.UpRaw) {
+			msg := fmt.Sprintf("上游 %d 秒未返回响应头（请求体 %d KB，上游过载或请求已失效，请重试）",
+				int(noHeadTimeoutFor(rec.UpRaw).Seconds()), rec.UpRaw/1024)
+			noteErr(msg)
+			s.failWithStatus(conn, 504, msg)
 			return 504
 		}
 		if !e.WaitMore(nil, e.Gen()) {
