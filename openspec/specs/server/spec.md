@@ -317,6 +317,56 @@ transfer-encoding / upgrade / content-length / host）。
 - **WHEN** 上游返回 400
 - **THEN** 服务端逐请求日志（server-<date>.jsonl）的 `status` 为 400，不得记成 200
 
+## 并发不变量（两次线上事故后固化）
+
+> 背景：2026-12-02 与 2026-12-03 两次线上请求完全卡死，goroutine dump 都显示
+> 100+ goroutine 阻塞在 `Manager.mu` 上，持有者在文件系统调用里（`unlinkat`、
+> `zstd.Decoder.Close`）。修复见 `5f07220`、`69de942`。以下不变量是这两次事故
+> 的直接产物，任何改动 spool/字典缓存的 PR 都必须逐条对照。
+
+### Requirement: 全局锁内不得做文件系统 IO
+
+`Manager.mu` 的临界区只允许内存操作：查表、改计数、移动指针、入队。禁止在持锁
+期间调用 `unlink`/`rename`/`fsync`/`close`/`ReadDir`/`Stat`/`OpenFile`，也禁止
+持锁等待任何可能长时间不返回的外部解码器关闭。
+
+- **WHEN** 淘汰一个 2.2GB 区域的条目
+- **THEN** 锁内只做「内存标记 + 入 reap 队列」，`unlink` 在锁外的 `reapLoop` 完成
+- **WHEN** 关闭一个仍被 active 游标引用的压缩条目
+- **THEN** 锁内不得调用 `zstd.Decoder.Close`；须先标记 `closed` 并广播等待者退出，
+  由后台 goroutine 关闭（`closeCursorTimeout = 5s` 兜底）
+
+#### Scenario: 回归测试
+
+- **WHEN** 跑 `go test ./internal/spool/ -run 'LockPressure|CursorClose' -count=1`
+- **THEN** `TestConcurrentAcquireFinishUnderCachePressure`、
+  `TestEvictDoesNotHangOnActiveCompressedCursor`、`TestEvictDoesNotBlockOnSlowCursor`
+  全部在 5s 内通过
+
+### Requirement: 请求路径上不得 O(n)
+
+请求路径（`Acquire`/`wireSource.Read`/`Commit`）只允许 O(1) 计数读取与单条目
+操作。区域字节总量 SHALL 由原子计数维护，禁止逐条目累加或逐条目加锁。
+
+- **WHEN** 16k 条目、10 并发持续请求
+- **THEN** 每次请求不触碰超过常数个条目；`regionBytes` 为 `atomic.Int64` 读
+
+### Requirement: 启动不得阻塞监听
+
+`spool.New` 只做 `MkdirAll` 与 tmp 区清理，随后异步补水/裁剪；`New` 的耗时与
+幂等条目数量无关。就绪后允许预算暂时软超。
+
+- **WHEN** 28k 条目 / 2.2GB 幂等区重启
+- **THEN** `New` 返回 < 1s，端口立即可用（`TestNewReturnsFastWithManyIdemFiles`）
+
+### Requirement: 淘汰后不得复活
+
+异步删除窗口内，已被移出索引的 key 不得因磁盘上文件尚在而被冷查重新水合。
+
+- **WHEN** 条目已淘汰、`unlink` 尚未完成，客户端带旧 key 续传
+- **THEN** 冷查拒绝（tombstone 命中），回 409 delta-miss，不得返回不完整字节
+  （`TestEmptySuccessNotReplayed`）
+
 ## 已知边界
 
 - 服务端**不做调用方鉴权**：没有 API key 白名单、没有租户概念，靠网络边界（只暴露
