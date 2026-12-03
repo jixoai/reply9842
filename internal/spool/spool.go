@@ -1247,9 +1247,9 @@ func (m *Manager) startupMaintenance(startedAt time.Time) {
 			m.idemBytes.Store(n)
 		}
 	}
-	m.mu.Lock()
-	m.evictLocked()
-	m.mu.Unlock()
+	// 分片淘汰，不持锁：重启后 idem 区可能有上万条历史条目，一次 evictLocked
+	// 会把 m.mu 按住分钟级（2026-12-03 事故的形态）。
+	m.evictOutsideLock()
 }
 
 // waitMaintenance 等后台整理结束（测试用；生产不调用）。
@@ -1432,8 +1432,9 @@ func (m *Manager) Hydrate(ctx context.Context, batch int, pause time.Duration) i
 		m.entries[e.Key] = e
 		e.elem = m.idemLRU.PushFront(e)
 	}
-	m.evictLocked()
 	m.mu.Unlock()
+	// 补水可能塞入上千条，淘汰必须分片且不持锁（同 startupMaintenance）。
+	m.evictOutsideLock()
 	return len(loaded)
 }
 
@@ -2039,49 +2040,9 @@ func (m *Manager) accountLocked(inIdem bool, delta int64) {
 //
 // 2026-12-02 事故后：只做内存移除，真正的 close/unlink 交给异步淘汰器
 // （Manager.reap）。请求路径不再执行任何文件系统删除，也不会被慢盘卡住。
-func (m *Manager) evictLocked() {
-	// tmp 区：只淘汰 Detached/Complete（Active 不淘汰）
-	for {
-		cur := m.regionBytes(false)
-		if cur <= m.tmpBudget {
-			break
-		}
-		victim := m.pickVictim(m.tmpLRU)
-		if victim == nil {
-			break
-		}
-		before := cur
-		m.removeLocked(victim)
-		if m.regionBytes(false) >= before {
-			break // 防御：淘汰没能释放字节，避免死循环
-		}
-	}
-	// idem 区：先按条数封顶（O(1)，不遍历）、再按字节预算 LRU 淘汰。
-	if m.idemMaxEntries > 0 {
-		for m.idemLRU.Len() > m.idemMaxEntries {
-			el := m.idemLRU.Back()
-			if el == nil {
-				break
-			}
-			m.removeLocked(el.Value.(*Entry))
-		}
-	}
-	for {
-		cur := m.regionBytes(true)
-		if cur <= m.idemBudget {
-			break
-		}
-		el := m.idemLRU.Back()
-		if el == nil {
-			break
-		}
-		before := cur
-		m.removeLocked(el.Value.(*Entry))
-		if m.regionBytes(true) >= before {
-			break
-		}
-	}
-}
+// evictLocked 已移除：它把"淘汰多少条"当成一次原子操作，在 7970 条目的 idem 区
+// 上单次持锁可达分钟级（2026-12-03 事故）。所有调用点改用 evictOutsideLock()，
+// 它按 64 条分片、每片释放锁。需要持锁语义时用 evictLockedN(limit)。
 
 // pickVictim 从 LRU 尾部向前找一个非 Active 条目
 func (m *Manager) pickVictim(l *list.List) *Entry {
