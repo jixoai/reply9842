@@ -31,6 +31,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"os"
 	"path/filepath"
 	"sort"
@@ -152,12 +153,16 @@ type EventMark struct {
 	ID     string
 }
 
+// errEntryClosed 条目已被淘汰/关闭。读取方（含解码器的 wireSource）看到它
+// 必须立刻退出，不能在「等上游继续写」的循环里继续等。
+var errEntryClosed = errors.New("spool: entry closed")
+
 // ensureFileLocked 返回数据文件句柄。水合条目（重启后按 key 恢复）第一次
 // 真正读/写时才打开文件——启动阶段绝不 open 2 万个 fd。
 // 调用方必须持有 e.mu。
 func (e *Entry) ensureFileLocked() (*os.File, error) {
 	if e.closed {
-		return nil, errors.New("spool: entry closed")
+		return nil, errEntryClosed
 	}
 	if e.file != nil {
 		return e.file, nil
@@ -495,6 +500,12 @@ func (s *wireSource) Read(p []byte) (int, error) {
 			return 0, nil
 		}
 		s.e.mu.Lock()
+		if s.e.closed {
+			// 条目已被淘汰：解码器必须尽快结束，否则 zstd.Decoder.Close()
+			// 会一直等这个 Read 返回（2026-12-03 线上锁堆积事故的根因）。
+			s.e.mu.Unlock()
+			return 0, errEntryClosed
+		}
 		f, ferr := s.e.ensureFileLocked()
 		wire, complete := s.e.wire, s.e.complete
 		if ferr != nil {
@@ -520,7 +531,9 @@ func (s *wireSource) Read(p []byte) (int, error) {
 		if complete {
 			return 0, io.EOF
 		}
-		// 等上游继续写，或等空闲超时把缓冲推出来
+		// 等上游继续写，或等空闲超时把缓冲推出来。
+		// 条目被淘汰时 WaitMoreFor 立即返回（closed 会唤醒 waiter），
+		// 下一轮循环开头就能看到 closed —— Close 不再等一个完整的空闲周期。
 		gen := s.e.Gen()
 		if !s.e.WaitMoreFor(downlink.DefaultFlushIdle, gen) {
 			s.e.FlushDown()
@@ -926,10 +939,14 @@ func (e *Entry) ensureEventsIndex() {
 
 // Close 关闭文件句柄
 func (e *Entry) Close() error {
+	// 先置 closed 再关游标：wireSource.Read 每轮都检查它，否则 dec.Close()
+	// 可能永久等一个「条目未完成、在等上游写入」的读取方（2026-12-03 事故）。
+	e.mu.Lock()
+	e.closed = true
+	e.mu.Unlock()
 	e.closeCursor()
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	e.closed = true
 	if e.file != nil {
 		err := e.file.Close()
 		e.file = nil
@@ -992,23 +1009,40 @@ type Manager struct {
 }
 
 // reapItem 一次延迟删除。
+//
+// cur 只能在**锁外**关闭：压缩游标背后是 zstd.Decoder，它的读端
+// wireSource.Read 可能正阻塞在等上游写入（条目未完成时永远等不到 EOF），
+// dec.Close() 要等该 Read 返回。把 closeCursor 留在 m.mu 内就是 2026-12-03
+// 线上第二起锁堆积的直接原因（138/155 goroutine 等锁，RSS 457MB）。
+//
+// 两种形态互斥：
+//   - cur != nil：游标已从条目摘下，后台直接关闭即可；
+//   - e != nil：读取方正持有 readMu，游标仍挂在条目上，后台调 closeCursor
+//     兜底（wireSource 在条目 closed 后会立刻退出，等待有界）。
 type reapItem struct {
 	key  [32]byte
 	path string
 	f    *os.File
+	cur  *cursor
+	e    *Entry
 	done chan struct{} // 测试用：处理完关闭；生产路径为 nil
 }
 
 // enqueueReap 把删除工作交给后台。绝不阻塞调用方。
 func (m *Manager) enqueueReap(it reapItem) {
-	if it.path == "" && it.f == nil {
+	if it.path == "" && it.f == nil && it.cur == nil && it.e == nil {
 		return
 	}
 	select {
 	case m.reap <- it:
 	default:
-		// 队列满：不就地删除（那会把 unlink 又拖回锁内，正是本次事故的形态）。
-		// 文件留给下次维护扫描/重启清理；墓碑保留，条目不会被复活。
+		// 队列满：不就地删除（那会把 unlink 又拖回锁内，正是本次事故的形态），
+		// 也不能就地关游标（同一个阻塞风险）。文件留给下次维护扫描/重启清理，
+		// 墓碑保留使条目不被复活；游标单独起 goroutine 关闭（仍受 5s 兜底），
+		// 保证解码器 goroutine 不会因为队列满而永久泄漏。
+		if it.cur != nil || it.e != nil {
+			go reapCursor(it)
+		}
 	}
 }
 
@@ -1017,6 +1051,7 @@ func reapOne(it reapItem) {
 	if it.done != nil {
 		defer close(it.done)
 	}
+	reapCursor(it)
 	if it.f != nil {
 		_ = it.f.Close()
 	}
@@ -1028,6 +1063,42 @@ func reapOne(it reapItem) {
 		return
 	}
 	_ = os.Remove(strings.TrimSuffix(it.path, ".dat") + ".meta")
+}
+
+// closeCursorTimeout 单次游标关闭的兜底上限。
+//
+// wireSource.Read 已经在条目 closed 后立即返回（最迟一个空闲周期 200ms），
+// 正常路径是有界的；这条超时只防 zstd 内部异常把 reap 队列堵死——
+// 单个坏游标宁可泄漏一个 goroutine，也不能让淘汰停摆。
+const closeCursorTimeout = 5 * time.Second
+
+// reapCursor 在锁外关闭解码游标，带超时兜底。
+//
+// 绝不阻塞 reap 队列：关闭本身已在独立 goroutine 里执行，队列立即继续处理
+// 后续条目——一个坏游标最多泄漏它自己的 goroutine，不会让淘汰停摆。
+// closeCursor 会等 readMu（读取方要先看到 entry.closed 才退出），这段等待
+// 同样受 closeCursorTimeout 约束。
+func reapCursor(it reapItem) {
+	if it.cur == nil && it.e == nil {
+		return
+	}
+	go func() {
+		closed := make(chan struct{})
+		go func() {
+			if it.cur != nil {
+				it.cur.dec.Close() // 已摘下：无竞争，毫秒级
+			} else {
+				it.e.closeCursor()
+			}
+			close(closed)
+		}()
+		select {
+		case <-closed:
+		case <-time.After(closeCursorTimeout):
+			log.Printf("spool: 关闭解码游标超时（%v），放弃该游标（key=%x）",
+				closeCursorTimeout, it.key[:4])
+		}
+	}()
 }
 
 // clearTomb 后台删除完成后摘除墓碑。文件已不在磁盘上，冷查自然会 miss。
@@ -1755,6 +1826,21 @@ func (m *Manager) flushReap() {
 	}
 }
 
+// detachCursor 尝试把解码游标从条目上摘走（只在没有读取方持锁时成功）。
+//
+// 绝不阻塞：TryLock 失败即说明读取方正在用游标——此时游标仍留在 e.cur，
+// 由后台 closeCursor 兜底（它要等 readMu，而 wireSource 看得到 e.closed，
+// 等待有界）。可从 m.mu 内调用。
+func (e *Entry) detachCursor() (*cursor, bool) {
+	if !e.readMu.TryLock() {
+		return nil, true // 读取方在用：交给后台 closeCursor
+	}
+	c := e.cur
+	e.cur = nil
+	e.readMu.Unlock()
+	return c, false
+}
+
 func (m *Manager) removeLocked(e *Entry) {
 	e.mu.Lock()
 	path := e.path
@@ -1768,11 +1854,21 @@ func (m *Manager) removeLocked(e *Entry) {
 	m.accountLocked(inIdem, -billable)
 	e.file = nil
 	e.closed = true
+	// 立刻唤醒所有等待者：读取方（wireSource 的等待循环、以及别处等头的
+	// goroutine）必须马上看到 closed，不能等下一个 Append/Finish 才醒。
+	e.gen++
+	close(e.notify)
+	e.notify = make(chan struct{})
 	e.mu.Unlock()
 
-	// 压缩条目的解码游标持有后台 goroutine（zstd 流解码器），
-	// 条目被淘汰时必须显式关闭，否则每个被淘汰的压缩条目泄漏一个 goroutine。
-	e.closeCursor()
+	// 压缩条目的解码游标持有后台 goroutine（zstd 流解码器），条目被淘汰时
+	// 必须显式关闭，否则每个被淘汰的压缩条目泄漏一个 goroutine。
+	//
+	// 但关闭**不能在这里做**：dec.Close() 要等它的读端 wireSource.Read 返回，
+	// 而该 Read 在条目未完成时一直等上游写入。2026-12-03 线上就是它把 m.mu
+	// 永久占住（138/155 goroutine 等锁）。这里只摘指针 / 记下待关闭对象，
+	// 真正关闭交给 reap 队列在锁外执行（带 5s 兜底）。
+	cur, busy := e.detachCursor()
 
 	delete(m.entries, e.Key)
 	m.tomb[e.Key] = struct{}{}
@@ -1787,7 +1883,13 @@ func (m *Manager) removeLocked(e *Entry) {
 	// fd 与文件删除都**不在这里做**：close 是系统调用，unlink 在 XFS 上可能
 	// 阻塞数十秒（2026-12-02 实测 51 分钟），放在 m.mu 里会把所有请求串死。
 	// 交给异步淘汰器（m.reap 队列）在锁外执行。
-	m.enqueueReap(reapItem{key: e.Key, path: path, f: f})
+	it := reapItem{key: e.Key, path: path, f: f}
+	if busy {
+		it.e = e // 游标还在条目上：后台 closeCursor 兜底
+	} else {
+		it.cur = cur
+	}
+	m.enqueueReap(it)
 }
 
 // regionBytes 读取某区域的**磁盘占用**（O(1)，原子读，不持锁）。
