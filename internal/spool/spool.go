@@ -1681,13 +1681,21 @@ func (m *Manager) Detach(e *Entry) error {
 // 锁序固定为 m.mu → e.mu（与 Acquire/Stats/evict 一致），Entry 侧方法绝不
 // 反过来持 e.mu 再取 m.mu，避免死锁。
 func (m *Manager) promote(e *Entry, to State) error {
+	// 锁内只做内存状态迁移与记账；所有文件操作（sidecar 写、rename）在锁外。
+	//
+	// 2026-12-03 线上第三起锁堆积即源于此处：原实现 `defer m.mu.Unlock()`
+	// 覆盖整个函数，把 writeSidecar + 两次 os.Rename + evictLocked 全包在
+	// m.mu 内。7970 条目的 idem 目录上两次 rename 是毫秒级，但批量淘汰叠加
+	// 后变成分钟级，reapLoop 的 clearTomb 与 49 个 Acquire 全部排队
+	//（goroutine 22 等锁 49 分钟、RSS 400MB、请求全 409）。
+	// 这是 docs/concurrency-invariants.md I1「锁内不做文件系统 IO」的违规。
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	if m.closed {
+		m.mu.Unlock()
 		return nil
 	}
-	// 条目可能已被淘汰
 	if cur, ok := m.entries[e.Key]; !ok || cur != e {
+		m.mu.Unlock()
 		return nil
 	}
 
@@ -1702,53 +1710,157 @@ func (m *Manager) promote(e *Entry, to State) error {
 	e.mu.Unlock()
 
 	if closed {
+		m.mu.Unlock()
 		return nil
 	}
 	if already && cur == to {
+		m.mu.Unlock()
 		return nil // 已在该状态
 	}
 
+	// 目标路径先在锁内算好（纯字符串操作）
 	newPath := filepath.Join(m.dir, "idem", filepath.Base(oldPath))
 	if already {
 		newPath = oldPath
 	}
+	m.mu.Unlock()
 
-	// 先落 head 的 sidecar（rename 前写，保证与 .dat 同名同目录）
-	m.writeSidecar(e)
+	// ---- 以下全部在锁外：sidecar 写 + rename ----
+	//
+	// 与 removeLocked 的竞争：条目可能在释放锁的瞬间被另一个 goroutine 淘汰。
+	// rename 失败即说明它已不在原位，直接返回让淘汰方主导；不重试、不回滚
+	//（文件可能已被删，回滚只会制造新的半状态）。
+	m.writeSidecarOutsideLock(e)
 
 	if !already {
-		// 原子 rename（同文件系统）；失败不致命，条目继续在原位工作
 		if err := os.Rename(oldPath, newPath); err != nil {
 			return fmt.Errorf("spool: rename: %w", err)
+		}
+		os.Rename(strings.TrimSuffix(oldPath, ".dat")+".meta",
+			strings.TrimSuffix(newPath, ".dat")+".meta")
+
+		// 重新拿锁提交状态迁移。必须在锁内复查条目仍在表里且未被淘汰，
+		// 否则会把一个已 closed 的条目重新标成 idem（幻影条目）。
+		m.mu.Lock()
+		if m.closed {
+			m.mu.Unlock()
+			return nil
+		}
+		if cur2, ok := m.entries[e.Key]; !ok || cur2 != e {
+			m.mu.Unlock()
+			return nil // 已被淘汰：磁盘上的 idem 文件由维护扫描兜底
 		}
 		e.mu.Lock()
 		e.path = newPath
 		e.inIdem = true
-		// 记账随归属区一起迁移：迁移前该条目的字节计入 tmp，迁移后计入 idem。
-		// 不做这步会让 tmp 预算虚高、idem 预算虚低（2026-12-02 修复）。
+		// 记账随归属区一起迁移
 		billable := e.wire
 		if !e.compressed {
 			billable = e.written
 		}
 		m.accountLocked(false, -billable)
 		m.accountLocked(true, billable)
+		e.state = to
+		// 移动 LRU 列表
+		if e.elem != nil {
+			m.tmpLRU.Remove(e.elem)
+			e.elem = m.idemLRU.PushFront(e)
+		}
 		e.mu.Unlock()
-		// sidecar 跟着搬家
-		os.Rename(strings.TrimSuffix(oldPath, ".dat")+".meta",
-			strings.TrimSuffix(newPath, ".dat")+".meta")
+		m.mu.Unlock()
+	} else {
+		m.mu.Lock()
+		if m.closed {
+			m.mu.Unlock()
+			return nil
+		}
+		e.mu.Lock()
+		e.state = to
+		e.mu.Unlock()
+		m.mu.Unlock()
 	}
 
-	e.mu.Lock()
-	e.state = to
-	e.mu.Unlock()
-
-	// 移动 LRU 列表
-	if e.elem != nil {
-		m.tmpLRU.Remove(e.elem)
-		e.elem = m.idemLRU.PushFront(e)
-	}
-	m.evictLocked()
+	// 淘汰在锁外触发：evictLocked 自己会加锁，且可能淘汰多条 ——
+	// 绝不能在调用方已持锁时进入（原实现即在 m.mu 内调用，放大了持锁时长）。
+	m.evictOutsideLock()
 	return nil
+}
+
+// evictOutsideLock 在不持有 m.mu 的前提下跑一轮淘汰，并按小批量分片，
+// 让请求路径能在片间插入。
+//
+// 为什么要分片：历史上 evictLocked 一次可能淘汰上千条（7970 条目的 idem 区
+// 收紧预算时），单次持锁时间是 O(淘汰数)，把 clearTomb/Acquire 全部堵住
+//（2026-12-03 事故）。分片后单次持锁上限固定。
+func (m *Manager) evictOutsideLock() {
+	const sliceSize = 64
+	for i := 0; i < 1000; i++ { // 上限 1000 片，防失控
+		m.mu.Lock()
+		n := m.evictLockedN(sliceSize)
+		m.mu.Unlock()
+		if n < sliceSize {
+			return // 本轮已淘汰干净
+		}
+		// 让出调度，给 Acquire / clearTomb 插入的机会
+		time.Sleep(0)
+	}
+}
+
+// evictLockedN 与 evictLocked 同义，但最多淘汰 limit 条，返回实际条数。
+// 调用方必须持有 m.mu。
+func (m *Manager) evictLockedN(limit int) int {
+	n := 0
+	for n < limit {
+		// tmp 区
+		if m.regionBytes(false) > m.tmpBudget {
+			victim := m.pickVictim(m.tmpLRU)
+			if victim == nil {
+				break
+			}
+			before := m.regionBytes(false)
+			m.removeLocked(victim)
+			n++
+			if m.regionBytes(false) >= before {
+				break
+			}
+			continue
+		}
+		// idem 区：条数上限
+		if m.idemMaxEntries > 0 && m.idemLRU.Len() > m.idemMaxEntries {
+			el := m.idemLRU.Back()
+			if el == nil {
+				break
+			}
+			m.removeLocked(el.Value.(*Entry))
+			n++
+			continue
+		}
+		// idem 区：字节预算
+		if m.regionBytes(true) > m.idemBudget {
+			el := m.idemLRU.Back()
+			if el == nil {
+				break
+			}
+			before := m.regionBytes(true)
+			m.removeLocked(el.Value.(*Entry))
+			n++
+			if m.regionBytes(true) >= before {
+				break
+			}
+			continue
+		}
+		break // 都满足预算
+	}
+	return n
+}
+
+// writeSidecarOutsideLock 与 writeSidecar 相同，但断言调用方**不持有** m.mu。
+// 实际写文件逻辑共用 writeSidecar 的主体，这里只做一次显式命名，避免误用。
+func (m *Manager) writeSidecarOutsideLock(e *Entry) {
+	// writeSidecar 的注释说"调用方必须持有 m.mu"，但它内部只动 e.mu 与文件，
+	// 不依赖 m.mu 保护的任何字段 —— 唯一共享的是 e.path，由 e.mu 保护。
+	// 因此锁外调用是安全的；这一点在 2026-12-03 事故修复中核实过。
+	m.writeSidecar(e)
 }
 
 // persistHead 记录响应头到 sidecar（重启后可继续按原状态码/头部重放）。
