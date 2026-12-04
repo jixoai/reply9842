@@ -405,17 +405,37 @@ func (g *testRig) waitStoreHas(h codec.Hash) {
 
 // ---- 基础设施 ----
 
-// reserveTCPAddr 拿一个空闲的 127.0.0.1 端口。listen 后立即关闭：transport.Server
-// 的 QUIC(UDP) 与 TCP 需要落在同一端口号，而 :0 只让其中一个拿到随机端口。
+// reserveTCPAddr 拿一个 TCP 与 UDP 都空闲的 127.0.0.1 端口。
+//
+// `transport.Server` 同时监听 TCP 与 QUIC(UDP)，且两者必须落在同一端口号，
+// 所以 :0 只让其中一个拿到随机端口是不够的。这里先用 TCP 挑一个号，再验证
+// 同一个号的 UDP 也能 bind —— 只验证 TCP 会留下一个真实的 flake：
+// 挑中的端口上 UDP 已被别人占用时，`tr.Listen` 会在 QUIC 侧报
+// `bind: address already in use`（实测 2026-12-04 间歇复现，
+// TestUpstreamErrorRecordedWithRealStatus 因此偶发失败）。
+//
+// 两个 socket 在返回前都会关闭；调用方紧接着 bind，中间窗口很短，
+// 但至少不会「挑的时候就已知 UDP 不可用」。
 func reserveTCPAddr(t *testing.T) string {
 	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("reserve port: %v", err)
+	for attempt := 0; attempt < 20; attempt++ {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("reserve tcp port: %v", err)
+		}
+		addr := ln.Addr().String()
+		// 同一端口号再试 UDP：不可用就换一个 TCP 端口重试。
+		pc, uerr := net.ListenPacket("udp", addr)
+		if uerr != nil {
+			_ = ln.Close()
+			continue
+		}
+		_ = pc.Close()
+		_ = ln.Close()
+		return addr
 	}
-	addr := ln.Addr().String()
-	_ = ln.Close()
-	return addr
+	t.Fatalf("连续 20 次都没找到 TCP+UDP 同时空闲的端口")
+	return ""
 }
 
 // writeSelfSignedCert 生成 127.0.0.1 的自签证书，供隧道 TLS 用。

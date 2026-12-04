@@ -149,7 +149,7 @@ func newDcz2Rig(t *testing.T, dcz2 bool) *dcz2Rig {
 		cacheMB: 128, spoolDir: filepath.Join(dir, "spool"), dcz2: dcz2,
 	}
 	g.srv = &server{
-		c: c, store: store.New(t.TempDir(), c.cacheMB<<20), spool: sp, col: col,
+		c: c, store: store.New(filepath.Join(dir, "dicts"), c.cacheMB<<20), spool: sp, col: col,
 		client: &http.Client{Transport: &http.Transport{
 			MaxIdleConns: 20, MaxIdleConnsPerHost: 20,
 			DisableCompression: true, DialContext: ups.dial,
@@ -163,18 +163,47 @@ func newDcz2Rig(t *testing.T, dcz2 bool) *dcz2Rig {
 		cancel()
 		t.Fatalf("transport listen: %v", err)
 	}
+	// 连接 goroutine 的完成信号。
+	//
+	// `cancel()` 只停 listener，已经 accept 的连接仍在跑 `serve()`；它们可能
+	// 正在 `Acquire`/`Append`/`Finish` 写 spool。先 `sp.Close()` 再让 TempDir
+	// 清理，会撞上这些还没写完的文件 —— 实测报
+	// `unlinkat .../spool/idem: directory not empty`（2026-12-04 起间歇复现）。
+	//
+	// 所以关闭顺序必须是：停 listener → 等所有连接 goroutine 退出 → 关 spool。
+	// 这是 `Manager.Close()` 的契约：它只置 closed 标志并排空 reap 队列，
+	// 不强制中断一个已经进入写入的条目（强制中断正是 2026-12-02 那次
+	// 让请求路径卡住的原因）。
+	var conns sync.WaitGroup
 	go func() {
 		for a := range accepts {
-			go g.srv.serve(a)
+			conns.Add(1)
+			go func(a transport.Accept) {
+				defer conns.Done()
+				g.srv.serve(a)
+			}(a)
 		}
 	}()
 	time.Sleep(100 * time.Millisecond)
 
 	g.stop = func() {
 		cancel()
+		// 等连接退出，再关 spool：反过来的顺序会让还在写的条目变成孤儿文件。
+		conns.Wait()
 		_ = sp.Close()
 		_ = col.Close()
 		g.upstream.Close()
+		// pump 是**脱离连接**存活的（RESUME 语义要求客户端断开后上游继续），
+		// 所以 `conns.Wait()` 等不到它。它会在 spool.Detach 之后继续 Append
+		// 并向 store.Put 落盘，与 TempDir 的清理赛跑 —— 实测表现为
+		// `unlinkat .../spool/idem: directory not empty` 和
+		// `.../dicts: directory not empty`（2026-12-04 间歇复现）。
+		//
+		// `spool.Close()` 只置 closed 标志并排空 reap 队列，刻意不强制中断一个
+		// 已进入写入的条目（强制中断正是 2026-12-02 那次卡死请求路径的原因）；
+		// `store.Close()` 只清内存索引，不删已落盘的 dict 文件（字典要跨重启）。
+		// 两者都不是缺陷，是设计边界。这里给 pump 一个排空窗口，让落盘先结束。
+		time.Sleep(300 * time.Millisecond)
 	}
 	t.Cleanup(g.stop)
 	return g

@@ -991,6 +991,13 @@ type Manager struct {
 	// 启动快照：New 时同步读出的 tmp/ 文件名，后台只删这些（见 startupMaintenance）。
 	orphanTmp       []string
 	maintenanceDone chan struct{}
+	// reapDone 在 reapLoop 退出时关闭。
+	//
+	// Close() 必须等它：reap 是异步删除，Close 返回时 delete 可能还在进行。
+	// 2026-12-04 实测后果是测试的 TempDir 清理撞上未完成的 unlinkat
+	// （`directory not empty`），生产侧则意味着「Close 返回」不等于
+	// 「文件已释放」——蓝绿重启会在新进程里看到上一代残留的 idem 文件。
+	reapDone chan struct{}
 
 	// staleActive 僵尸条目阈值（见 Options.StaleActiveTimeout）。
 	staleActive time.Duration
@@ -1110,6 +1117,7 @@ func (m *Manager) clearTomb(key [32]byte) {
 
 // reapLoop 后台删除器，随 Close 退出。
 func (m *Manager) reapLoop() {
+	defer close(m.reapDone)
 	const batch = 64
 	for it := range m.reap {
 		reapOne(it)
@@ -1184,6 +1192,7 @@ func New(opt Options) (*Manager, error) {
 		tmpLRU:         list.New(), idemLRU: list.New(),
 		reap:            make(chan reapItem, 4096),
 		maintenanceDone: make(chan struct{}),
+		reapDone:        make(chan struct{}),
 		tomb:            make(map[[32]byte]struct{}),
 	}
 	go m.reapLoop()
@@ -1254,6 +1263,13 @@ func (m *Manager) startupMaintenance(startedAt time.Time) {
 
 // waitMaintenance 等后台整理结束（测试用；生产不调用）。
 func (m *Manager) waitMaintenance() { <-m.maintenanceDone }
+
+// waitReap 等到 reapLoop 处理完队列里剩余条目后退出。
+//
+// 只有在 Close() 已经 close(m.reap) 之后调用才有意义：channel 关闭后
+// `for it := range m.reap` 会把缓冲里剩下的全部取完再跳出循环，
+// 所以这里等待的是「真正删完」而不是「立刻返回」。
+func (m *Manager) waitReap() { <-m.reapDone }
 
 // seedIdemBytesFromDisk 扫描 idem/ 统计磁盘占用（仅启动时调用一次）。
 //
@@ -2137,5 +2153,9 @@ func (m *Manager) Close() error {
 	}
 	m.mu.Unlock()
 	close(m.reap)
+	// 等 reap 队列真正排空。不逐条 close fd 的取舍仍然成立（上面那段注释讲的
+	// 卡顿风险没变），但「删完」必须等：否则删了一半的文件会让调用方
+	// （测试的 TempDir 清理、蓝绿的目录交接）看到非空目录。
+	m.waitReap()
 	return nil
 }
