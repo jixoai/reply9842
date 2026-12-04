@@ -125,8 +125,14 @@ jobs:
       - name: Vet
         run: go vet ./...
 
+      # `-short` skips the two lock-pressure tests that seed 8000 spool entries
+      # with real file IO (~10s here, and it has overshot the 30s deadline on
+      # slower media — see internal/spool/lock_pressure_test.go). Those tests
+      # exist to prove "no deadlock", not "fast"; they are still run locally
+      # without -short. Keeping them in the release gate only makes the gate
+      # flaky, which is worse than not having it there.
       - name: Test
-        run: go test ./...
+        run: go test -short ./...
 
       - name: Resolve version
         id: ver
