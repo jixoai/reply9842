@@ -1040,6 +1040,12 @@ type Manager struct {
 	// 测试钩子（生产恒为 nil；由 Options 的未导出字段注入）。
 	seedStageHook     func(phase string)
 	promoteWindowHook func()
+
+	// reapDropped 因 m.closed 而丢弃的 reapItem 数（issue #6 的丢弃分支）。
+	//
+	// 仅测试读取：用来断言「Close 之后 maintenance 真的走到了丢弃分支」，
+	// 而不是靠轮次碰运气（复核 M1）。生产不读它，但保留计数成本可忽略。
+	reapDropped atomic.Uint64
 }
 
 // reapItem 一次延迟删除。
@@ -1075,11 +1081,19 @@ type reapItem struct {
 // 不整体持有 m.mu）恰好在 close 之后走到这里 → panic: send on closed channel。
 // 丢弃是安全的：条目已从索引/预算中移除，tomb 也已在 removeLocked 里留下，
 // 文件留给下次启动清理（tmp 快照 / prune）兜底。
+//
+// 丢弃时仍要对齐队列满分支的资源回收：游标交给 reapCursor（带 5s 兜底），
+// 否则解码器 goroutine 只能等进程退出；fd 不在这里 close，依赖进程退出/
+// GC（Close 的取舍：不逐条 close 以免拖长关停）。
 func (m *Manager) enqueueReap(it reapItem) {
-	if m.closed {
+	if it.path == "" && it.f == nil && it.cur == nil && it.e == nil {
 		return
 	}
-	if it.path == "" && it.f == nil && it.cur == nil && it.e == nil {
+	if m.closed {
+		m.reapDropped.Add(1)
+		if it.cur != nil || it.e != nil {
+			go reapCursor(it)
+		}
 		return
 	}
 	select {
@@ -2277,9 +2291,12 @@ func (m *Manager) Close() error {
 	// 非阻塞的，持锁 close 不会等待任何发送方。
 	close(m.reap)
 	m.mu.Unlock()
-	// 等 reap 队列真正排空。不逐条 close fd 的取舍仍然成立（上面那段注释讲的
-	// 卡顿风险没变），但「删完」必须等：否则删了一半的文件会让调用方
-	// （测试的 TempDir 清理、蓝绿的目录交接）看到非空目录。
+	// 等 reap 队列真正排空：channel 关闭后 `for it := range m.reap` 会把
+	// 已入队的条目全部处理完才退出。语义边界要说清——Close 保证的是
+	// 「Close 之前已入队的删除会等完」；Close 之后才进入淘汰的条目按 #6
+	// 的规则在 enqueueReap 里丢弃，文件留给下次启动清理（tmp 快照 / prune），
+	// 所以 Close 返回不代表目录必然为空。不逐条 close fd 的取舍仍然成立
+	//（上面那段注释讲的卡顿风险没变）。
 	m.waitReap()
 	return nil
 }

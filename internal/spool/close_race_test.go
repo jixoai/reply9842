@@ -23,6 +23,9 @@ import (
 //   - 每轮 Close 后等 maintenance 收尾，避免后台 goroutine 跨轮堆积，
 //     同时使淘汰一定发生在 Close 之后（panic 发生在测试 goroutine 之外，
 //     不 wait 的话最后几轮可能来不及执行）。
+//   - 每条断言 drop>0：不能只以「不 panic」为判据。若本环境 200 轮都没走到
+//     enqueueReap 的 m.closed 丢弃分支，测试会 t.Fatalf 说明「无保护力」，
+//     而不是静默通过（复核 M1）。
 func TestCloseDuringStartupMaintenance(t *testing.T) {
 	dir := t.TempDir()
 	idemDir := filepath.Join(dir, "idem")
@@ -42,6 +45,7 @@ func TestCloseDuringStartupMaintenance(t *testing.T) {
 
 	const rounds = 200
 	const perRound = 2
+	var dropped uint64
 	for iter := 0; iter < rounds; iter++ {
 		m, err := New(Options{
 			Dir:        dir,
@@ -85,5 +89,13 @@ func TestCloseDuringStartupMaintenance(t *testing.T) {
 		// 旧实现会在这里 panic（maintenance 的 enqueueReap 撞上已关闭的
 		// reap channel）。
 		m.waitMaintenance()
+		dropped += m.reapDropped.Load()
 	}
+	// 关键断言：确实有一轮让 Close 之后的淘汰走到丢弃分支。没有它，
+	// 本测试只能证明「没 panic」，可能因为 maintenance 抢先跑完而假绿。
+	if dropped == 0 {
+		t.Fatalf("本环境 %d 轮都未触发 Close 后的 enqueueReap 丢弃分支，"+
+			"测试对此环境无保护力（需加大预置条目/轮次）", rounds)
+	}
+	t.Logf("%d 轮中累计丢弃 %d 个 reapItem（关闭后淘汰）", rounds, dropped)
 }
