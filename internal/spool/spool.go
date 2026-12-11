@@ -482,8 +482,8 @@ func (s sinkWriter) Write(p []byte) (int, error) {
 	mgr := e.mgr
 	inIdem := e.inIdem
 	if mgr != nil && inIdem {
-		mgr.idemWrites.Add(1)
-		defer mgr.idemWrites.Add(-1)
+		mgr.beginIdemWrite()
+		defer mgr.endIdemWrite()
 	}
 	n, err := f.WriteAt(p, e.wire)
 	e.wire += int64(n)
@@ -743,8 +743,8 @@ func (e *Entry) writePlainLocked(p []byte) error {
 	mgr := e.mgr
 	inIdem := e.inIdem
 	if mgr != nil && inIdem {
-		mgr.idemWrites.Add(1)
-		defer mgr.idemWrites.Add(-1)
+		mgr.beginIdemWrite()
+		defer mgr.endIdemWrite()
 	}
 	if _, err := f.WriteAt(p, e.wire); err != nil {
 		return err
@@ -1068,6 +1068,24 @@ type Manager struct {
 	// 又被记账加一遍。因此 WriteAt 前 +1、记账完成后 -1；merge 要求为 0。
 	idemWrites atomic.Int64
 
+	// idemCommitMu 串行化「idem 写入登记」与「seed 最终提交」（#7 复核 MAJOR-1）。
+	//
+	// 写路径只在登记/注销 idemWrites 时取读锁，**不包 WriteAt 的 IO**；
+	// merge 在「最终检查 + 读 cur + Store」整个提交段取写锁。论证：
+	//   - 写方若在 merge 取写锁前完成登记，idemWrites>0 会被检查看到；
+	//   - 若在登记前就被写锁挡住，它的 WriteAt/记账都发生在 Store 之后，
+	//     字节不在扫描值 n 里，记账只会加在 Store 之上；
+	//   - 若登记后又注销，说明记账已完成（gen 已 bump），检查会失败。
+	// 因此不存在「检查通过后写方完成记账、Store 再覆盖增量」的窗口。
+	idemCommitMu sync.RWMutex
+
+	// idemEpoch 幂等区淘汰代数：removeLocked 每摘除一个 idem 条目 +1。
+	//
+	// Hydrate / 冷加载在锁外读文件，插入前若发现 epoch 变了，说明期间有
+	// 淘汰发生：读到的可能是已扣账的条目（tomb 在异步 reap 后已清除，
+	// 单查 tomb 不够），必须放弃插入，否则会复活幽灵条目（#7/#8 MAJOR-2）。
+	idemEpoch atomic.Uint64
+
 	// seedDone/seedSkipped 启动 seed 的结算结果（受 m.mu 保护）。
 	//
 	// 放弃 seed 后历史 idem 字节没有进入 idemBytes。Hydrate / 冷加载随后把
@@ -1086,6 +1104,9 @@ type Manager struct {
 	writeWindowHook   func() // 仅测试用：idem 写的 WriteAt→记账窗口
 	seedStageHook     func(phase string)
 	promoteWindowHook func()
+	seedCommitHook    func() // 仅测试用：merge 读完 cur、Store 之前
+	hydrateInsertHook func() // 仅测试用：Hydrate 装表提交之前
+	coldLoadHook      func() // 仅测试用：冷加载读完、插表之前
 
 	// reapDropped 因 m.closed 而丢弃的 reapItem 数（issue #6 的丢弃分支）。
 	//
@@ -1162,6 +1183,22 @@ func (m *Manager) enqueueReap(it reapItem) {
 			go reapCursor(it)
 		}
 	}
+}
+
+// beginIdemWrite / endIdemWrite 登记「idem 文件体写入在途」。
+//
+// 读锁只包住 idemWrites 的增减，不包 WriteAt 的 IO；seed 提交段持写锁，
+// 保证提交期间不会有新写入完成登记（MAJOR-1）。
+func (m *Manager) beginIdemWrite() {
+	m.idemCommitMu.RLock()
+	m.idemWrites.Add(1)
+	m.idemCommitMu.RUnlock()
+}
+
+func (m *Manager) endIdemWrite() {
+	m.idemCommitMu.RLock()
+	m.idemWrites.Add(-1)
+	m.idemCommitMu.RUnlock()
 }
 
 // reapOne 执行一次真实的 close + unlink（锁外）。
@@ -1274,6 +1311,9 @@ type Options struct {
 	seedStageHook     func(phase string)
 	promoteWindowHook func()
 	writeWindowHook   func()
+	seedCommitHook    func()
+	hydrateInsertHook func()
+	coldLoadHook      func()
 }
 
 // defaultStaleActive 活跃条目的僵尸阈值。
@@ -1315,6 +1355,9 @@ func New(opt Options) (*Manager, error) {
 		seedStageHook:     opt.seedStageHook,
 		promoteWindowHook: opt.promoteWindowHook,
 		writeWindowHook:   opt.writeWindowHook,
+		seedCommitHook:    opt.seedCommitHook,
+		hydrateInsertHook: opt.hydrateInsertHook,
+		coldLoadHook:      opt.coldLoadHook,
 	}
 	go m.reapLoop()
 	// 启动阶段不碰幂等区（2026-11-16 重写）。
@@ -1449,8 +1492,13 @@ func (m *Manager) seedIdemBytesFromDisk() int64 {
 //
 // 最终检查 + 读 cur + Store 放进一次 m.mu（m1）：remove/promote/写记账的
 // 最后一次 bump 都在 m.mu 下，锁内复查能封掉「检查通过、Store 之前刚好
-// 发生扣账」的 TOCTOU；持锁段无 IO，不会重现锁堆积。写方向仍靠 idemWrites
-// 覆盖（WriteAt 在锁外发生，锁内复查不到它）。
+// 发生扣账」的 TOCTOU；持锁段无 IO，不会重现锁堆积。
+//
+// 写方向用 idemCommitMu 封口（MAJOR-1）：写路径只在登记/注销 idemWrites 时
+// 取读锁（不包 WriteAt 的 IO），这里整个检查+提交段取写锁。写方要么在检查
+// 前完成登记（idemWrites>0 → 放弃），要么被写锁挡到 Store 之后（字节不在 n
+// 里，记账只会加在 Store 之上），不存在「检查通过后完成记账、Store 覆盖
+// 增量」的窗口。
 //
 // 无论采纳还是放弃，都在 m.mu 内结算 seedDone/seedSkipped：Hydrate/冷加载
 // 的插表检查与这里串行化，不会出现「已决定放弃、插表却没补记账」的窗口
@@ -1458,7 +1506,9 @@ func (m *Manager) seedIdemBytesFromDisk() int64 {
 // 预算，淘汰会偏晚（低估），而不是偏早（高估会提前删掉可复用响应）。
 func (m *Manager) mergeIdemSeed(n int64, genBefore, removalsBefore uint64) {
 	m.mu.Lock()
+	m.idemCommitMu.Lock()
 	defer m.mu.Unlock()
+	defer m.idemCommitMu.Unlock()
 	ok := n > 0 &&
 		removalsBefore == 0 && m.idemRemovals.Load() == removalsBefore &&
 		m.idemGen.Load() == genBefore &&
@@ -1470,7 +1520,12 @@ func (m *Manager) mergeIdemSeed(n int64, genBefore, removalsBefore uint64) {
 	}
 	// 仍保留 n > cur 的下限：只抬高、不压低。扫描期间没有记账变更时 n 就是
 	// 一致快照；即使个别文件被外部删除，压低计数会丢掉已跟踪条目的字节。
-	if cur := m.idemBytes.Load(); n > cur {
+	cur := m.idemBytes.Load()
+	// 仅测试用：精确停在「读完 cur、尚未 Store」的提交窗口。
+	if m.seedCommitHook != nil {
+		m.seedCommitHook()
+	}
+	if n > cur {
 		m.idemBytes.Store(n)
 	}
 	m.seedDone = true
@@ -1596,13 +1651,20 @@ func (m *Manager) Hydrate(ctx context.Context, batch int, pause time.Duration) i
 		cands = cands[:limit]
 	}
 
-	loaded := make([]*Entry, 0, len(cands))
+	type hydrated struct {
+		e     *Entry
+		epoch uint64
+	}
+	loaded := make([]hydrated, 0, len(cands))
 	for i, c := range cands {
 		if ctx.Err() != nil {
 			break
 		}
+		// epoch 必须在读文件前取：读文件与插表之间若发生淘汰，说明这份
+		// 快照可能已经扣过账（tomb 也可能被 reap 清掉），不能插入（MAJOR-2）。
+		epoch := m.idemEpoch.Load()
 		if e, ok := m.hydrateOne(c.name); ok {
-			loaded = append(loaded, e)
+			loaded = append(loaded, hydrated{e, epoch})
 		}
 		if pause > 0 && (i+1)%batch == 0 {
 			select {
@@ -1613,10 +1675,22 @@ func (m *Manager) Hydrate(ctx context.Context, batch int, pause time.Duration) i
 		}
 	}
 
+	// 仅测试用：装表提交之前的确定性交错点（MAJOR-2 回归）。
+	if m.hydrateInsertHook != nil {
+		m.hydrateInsertHook()
+	}
+
 	m.mu.Lock()
-	for _, e := range loaded {
+	for _, h := range loaded {
+		e := h.e
 		if m.closed {
 			break
+		}
+		if m.idemEpoch.Load() != h.epoch {
+			continue // 读文件期间发生过 idem 淘汰：放弃这份预热快照
+		}
+		if _, dead := m.tomb[e.Key]; dead {
+			continue // 已淘汰、异步 unlink 尚未完成
 		}
 		if _, ok := m.entries[e.Key]; ok {
 			continue // 补水期间请求路径已水合（或新建了同名 tmp），不覆盖
@@ -1665,8 +1739,11 @@ func (m *Manager) hydrateOne(name string) (*Entry, bool) {
 	}
 	rawKey, kerr := hex.DecodeString(sc.Key)
 	if kerr != nil || len(rawKey) != 32 {
-		// 能读到 sidecar 但 key 损坏：.dat 存在，必然要删。
-		m.idemRemovals.Add(1)
+		// 能读到 sidecar 但 key 损坏：只有 .dat 真的存在时才计一次摘除，
+		// 否则陈旧 .meta 会让 seed 误判为有并发变更而放弃播种（复核 m2）。
+		if _, serr := os.Stat(path); serr == nil {
+			m.idemRemovals.Add(1)
+		}
 		os.Remove(path)
 		os.Remove(metaPath)
 		return nil, false
@@ -1781,7 +1858,12 @@ func (m *Manager) Acquire(key [32]byte) (*Entry, bool, error) {
 	m.mu.Unlock()
 
 	// 冷查要读 sidecar + stat 数据文件，不持 m.mu（否则会串行化所有并发 Acquire）。
+	epoch := m.idemEpoch.Load()
 	if e, ok := m.loadIdemByKey(key); ok {
+		// 仅测试用：读文件后、插表前的确定性交错点（MAJOR-2 回归）。
+		if m.coldLoadHook != nil {
+			m.coldLoadHook()
+		}
 		m.mu.Lock()
 		if m.closed {
 			m.mu.Unlock()
@@ -1793,16 +1875,25 @@ func (m *Manager) Acquire(key [32]byte) (*Entry, bool, error) {
 			e.Close()
 			return cur, true, nil
 		}
-		m.entries[key] = e
-		e.elem = m.idemLRU.PushFront(e)
-		// seed 未被成功采纳时冷加载也要补记账，理由同 Hydrate（B2）。
-		if !m.seedDone || m.seedSkipped {
-			if e.wire > 0 {
-				m.idemBytes.Add(e.wire)
+		_, dead := m.tomb[key]
+		if m.idemEpoch.Load() != epoch || dead {
+			// 读文件期间该 key 已被淘汰/扣账（tomb 也可能已被 reap 清掉），
+			// 这份快照不能再插回表里，否则会复活幽灵条目（MAJOR-2）。
+			// 按 miss 处理，继续走下面新建 tmp 的路径。
+			m.mu.Unlock()
+			e.Close()
+		} else {
+			m.entries[key] = e
+			e.elem = m.idemLRU.PushFront(e)
+			// seed 未被成功采纳时冷加载也要补记账，理由同 Hydrate（B2）。
+			if !m.seedDone || m.seedSkipped {
+				if e.wire > 0 {
+					m.idemBytes.Add(e.wire)
+				}
 			}
+			m.mu.Unlock()
+			return e, true, nil
 		}
-		m.mu.Unlock()
-		return e, true, nil
 	}
 
 	// 锁内只查表；OpenFile 在锁外（2026-12-04 审计发现）。
@@ -1985,6 +2076,8 @@ func (m *Manager) promote(e *Entry, to State) error {
 		// 只会让 seed 更保守（多放弃一次播种），不影响正确性。
 		m.promoting.Add(1)
 		defer m.promoting.Add(-1)
+		// 记下旧文件的身份，孤儿清理时用它确认 newPath 仍是本次 rename 的文件。
+		oldInfo, oldStatErr := os.Stat(oldPath)
 		if err := os.Rename(oldPath, newPath); err != nil {
 			return fmt.Errorf("spool: rename: %w", err)
 		}
@@ -1998,17 +2091,19 @@ func (m *Manager) promote(e *Entry, to State) error {
 		// 否则会把一个已 closed 的条目重新标成 idem（幻影条目）。
 		m.mu.Lock()
 		if m.closed || !m.entryStillLiveLocked(e) {
-			_, keyReused := m.entries[e.Key]
 			m.mu.Unlock()
 			// 条目已被淘汰/关闭：我们刚 rename 进来的文件不再被它引用，成了
 			// 无主文件（m3）。锁外 best-effort 删掉，避免永久占预算。
 			//
-			// 只在 key 已完全不在表里时删：若同 key 已建了新条目（keyReused），
-			// 新条目可能刚把**同一个** idem 路径写出来，删它会误伤别人的文件。
-			// 那种情况下旧文件由维护扫描/prune 按 mtime 兜底。
-			if !keyReused {
-				os.Remove(newPath)
-				os.Remove(strings.TrimSuffix(newPath, ".dat") + ".meta")
+			// 但 newPath 只由 key[:16] 决定：同前缀的另一条（或同 key 新条目）
+			// 可能已经 rename 到同一个路径。删除前用 inode 确认目标仍是本次
+			// rename 的文件（os.SameFile）；否则跳过，误删会把别人的成品文件
+			// 删掉（复核者用 128-bit 前缀碰撞 10/10 复现）。
+			if oldStatErr == nil {
+				if info, serr := os.Stat(newPath); serr == nil && os.SameFile(oldInfo, info) {
+					os.Remove(newPath)
+					os.Remove(strings.TrimSuffix(newPath, ".dat") + ".meta")
+				}
 			}
 			return nil
 		}
@@ -2255,6 +2350,8 @@ func (m *Manager) removeLocked(e *Entry) {
 		// 见 mergeIdemSeed：扣账先于异步 unlink，seed 扫描必须知道
 		// 「曾经/正在有 idem 文件待删」，不能把磁盘上还看得见的它计入。
 		m.idemRemovals.Add(1)
+		// 淘汰代数：Hydrate/冷加载用它识别「读文件期间发生了淘汰」（MAJOR-2）。
+		m.idemEpoch.Add(1)
 	}
 	m.accountLocked(inIdem, -billable)
 	e.file = nil
