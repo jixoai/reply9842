@@ -10,13 +10,17 @@ const path = require("node:path");
 
 const {
   RS_DEFAULT_VERSION,
+  RS_RELEASE_REPO,
   RS_RELEASES_API,
+  RS_TAG_PREFIX,
   RS_VERSION_ENV,
   artifactName,
   binaryPath,
   binaryVersion,
   cacheRoot,
+  checksumsUrl,
   parseArgs,
+  releaseUrl,
   resolveRsVersion,
   rsLatestPath,
 } = require("../lib/run");
@@ -129,6 +133,27 @@ test("rs 通道的 gui 在任何平台都没有产物", () => {
   assert.strictEqual(artifactName("gui", "rs"), null);
 });
 
+test("rs 下载/校验 URL 用 rs-v<version> tag，Go 通道仍用 v<version>", () => {
+  assert.strictEqual(RS_RELEASE_REPO, "jixoai/reply9842");
+  assert.strictEqual(RS_TAG_PREFIX, "rs-v");
+  assert.strictEqual(
+    RS_RELEASES_API,
+    "https://api.github.com/repos/jixoai/reply9842/releases",
+  );
+  assert.strictEqual(
+    releaseUrl("0.1.0", "cli-darwin-arm64", "rs"),
+    "https://github.com/jixoai/reply9842/releases/download/rs-v0.1.0/cli-darwin-arm64",
+  );
+  assert.strictEqual(
+    checksumsUrl("0.1.0", "rs"),
+    "https://github.com/jixoai/reply9842/releases/download/rs-v0.1.0/SHA256SUMS.txt",
+  );
+  assert.strictEqual(
+    releaseUrl("0.7.3", "cli-darwin-arm64"),
+    "https://github.com/jixoai/reply9842/releases/download/v0.7.3/cli-darwin-arm64",
+  );
+});
+
 // ---- binaryVersion ----
 
 test("binaryVersion：无字段跟随包版本，有字段用锚定值", () => {
@@ -147,7 +172,7 @@ test("binaryVersion：无字段跟随包版本，有字段用锚定值", () => {
 
 // ---- resolveRsVersion ----
 
-test("REPLY9842_RS_VERSION 优先：去掉前导 v，且完全不发请求", async () => {
+test("REPLY9842_RS_VERSION 优先：接受裸版本/v-/rs-v- 三种写法且不发请求", async () => {
   const dir = mkTmpDir();
   try {
     writeCache(dir, {
@@ -157,18 +182,20 @@ test("REPLY9842_RS_VERSION 优先：去掉前导 v，且完全不发请求", asy
       source: "github",
     });
     let calls = 0;
-    await withEnv("v0.3.0", async () => {
-      const r = await resolveRsVersion({
-        cacheRoot: dir,
-        now: () => NOW,
-        fetchImpl: async () => {
-          calls++;
-          throw new Error("不应发请求");
-        },
+    for (const input of ["0.3.0", "v0.3.0", "rs-v0.3.0"]) {
+      await withEnv(input, async () => {
+        const r = await resolveRsVersion({
+          cacheRoot: dir,
+          now: () => NOW,
+          fetchImpl: async () => {
+            calls++;
+            throw new Error("不应发请求");
+          },
+        });
+        assert.strictEqual(r.version, "0.3.0", `${input} 应归一化成裸版本号`);
+        assert.strictEqual(r.assets, null, "环境变量不提供 Release 元数据");
       });
-      assert.strictEqual(r.version, "0.3.0");
-      assert.strictEqual(r.assets, null, "环境变量不提供 Release 元数据");
-    });
+    }
     assert.strictEqual(calls, 0);
   } finally {
     rmDir(dir);
@@ -203,7 +230,7 @@ test("缓存未过期：直接命中，不发请求", async () => {
   }
 });
 
-test("API 成功：取第一个非 draft（prerelease 允许），只保留合法资产名并写缓存", async () => {
+test("API 成功：过滤 rs-v* 前缀，取最新非 draft（prerelease 允许）并写缓存", async () => {
   const dir = mkTmpDir();
   const calls = [];
   try {
@@ -214,11 +241,13 @@ test("API 成功：取第一个非 draft（prerelease 允许），只保留合�
         fetchImpl: async (url, init) => {
           calls.push({ url, init });
           return apiResponse([
-            { draft: true, tag_name: "v9.9.9", assets: [{ name: "cli-linux-amd64" }] },
+            // 普通 Go release 在前：不能因为它是第一个非 draft 就被当成 rs 版本
+            { draft: false, tag_name: "v0.7.3", assets: [{ name: "cli-darwin-arm64" }] },
+            { draft: true, tag_name: "rs-v9.9.9", assets: [{ name: "cli-linux-amd64" }] },
             {
               draft: false,
               prerelease: true,
-              tag_name: "v0.1.0",
+              tag_name: "rs-v0.1.0",
               assets: [
                 { name: "cli-darwin-arm64" },
                 { name: "server-darwin-arm64" },
@@ -230,7 +259,7 @@ test("API 成功：取第一个非 draft（prerelease 允许），只保留合�
           ]);
         },
       });
-      assert.strictEqual(r.version, "0.1.0");
+      assert.strictEqual(r.version, "0.1.0", "API tag 的 rs-v 前缀必须被剥掉");
       assert.deepStrictEqual(r.assets, ["cli-darwin-arm64", "server-darwin-arm64"]);
     });
 
@@ -320,10 +349,31 @@ test("非法 tag_name 被拒绝 → fallback", async () => {
         now: () => NOW,
         fetchImpl: async () =>
           apiResponse([
-            { draft: false, prerelease: true, tag_name: "../etc/passwd", assets: [] },
+            { draft: false, prerelease: true, tag_name: "rs-v../etc/passwd", assets: [] },
           ]),
       });
       assert.strictEqual(r.version, RS_DEFAULT_VERSION);
+      assert.strictEqual(readCache(dir).source, "fallback");
+    });
+  } finally {
+    rmDir(dir);
+  }
+});
+
+test("只有普通 Go release（无 rs-v* tag）→ fallback，不误用 v0.7.3", async () => {
+  const dir = mkTmpDir();
+  try {
+    await withEnv(undefined, async () => {
+      const r = await resolveRsVersion({
+        cacheRoot: dir,
+        now: () => NOW,
+        fetchImpl: async () =>
+          apiResponse([
+            { draft: false, tag_name: "v0.7.3", assets: [{ name: "cli-darwin-arm64" }] },
+          ]),
+      });
+      assert.strictEqual(r.version, RS_DEFAULT_VERSION);
+      assert.notStrictEqual(r.version, "0.7.3");
       assert.strictEqual(readCache(dir).source, "fallback");
     });
   } finally {

@@ -33,10 +33,14 @@ const KINDS = ["cli", "gui", "server"];
 
 // ---- Rust 金丝雀通道（--rs）常量 ----
 //
-// 金丝雀版与 Go 稳定版是两个仓库、两套 release，但资产文件名完全相同
-// （cli-darwin-arm64 等），所以通道也必须贯穿缓存路径与下载 URL，不能只换仓库。
-const RS_REPO = "jixoai/reply9842-rs";
-const RS_RELEASES_API = `https://api.github.com/repos/${RS_REPO}/releases`;
+// 金丝雀二进制镜像在公开的 Go 仓库，tag 为 rs-v<version>，资产名与 Go 版相同
+// （cli-darwin-arm64 等），所以通道必须贯穿缓存路径与下载 URL，不能只换 tag。
+//
+// 为什么不用 jixoai/reply9842-rs：那个仓库是私有的，匿名访问 releases/download
+// 返回 404，npm 用户没有凭据，公开包不能从它下载。
+const RS_RELEASE_REPO = "jixoai/reply9842";
+const RS_TAG_PREFIX = "rs-v";
+const RS_RELEASES_API = `https://api.github.com/repos/${RS_RELEASE_REPO}/releases`;
 const RS_VERSION_ENV = "REPLY9842_RS_VERSION";
 const RS_DEFAULT_VERSION = "0.1.0";
 const RS_CACHE_TTL_MS = 60 * 60 * 1000;
@@ -120,19 +124,25 @@ function binaryVersion() {
 // ---- 下载 ----
 
 function repoForChannel(channel) {
-  return channel === "rs" ? RS_REPO : REPO;
+  // rs 二进制镜像在公开 Go 仓库；rs 仓库私有，匿名下载 404
+  return channel === "rs" ? RS_RELEASE_REPO : REPO;
+}
+
+/** release tag 段：rs 通道是 rs-v<version>，Go 通道是 v<version>。 */
+function releaseTag(version, channel = "go") {
+  return channel === "rs" ? `${RS_TAG_PREFIX}${version}` : `v${version}`;
 }
 
 function releaseUrl(version, name, channel = "go") {
-  return `https://github.com/${repoForChannel(channel)}/releases/download/v${version}/${name}`;
+  return `https://github.com/${repoForChannel(channel)}/releases/download/${releaseTag(version, channel)}/${name}`;
 }
 
 function checksumsUrl(version, channel = "go") {
-  return `https://github.com/${repoForChannel(channel)}/releases/download/v${version}/SHA256SUMS.txt`;
+  return `https://github.com/${repoForChannel(channel)}/releases/download/${releaseTag(version, channel)}/SHA256SUMS.txt`;
 }
 
 function rsReleaseTagUrl(version) {
-  return `https://github.com/${RS_REPO}/releases/tag/v${version}`;
+  return `https://github.com/${RS_RELEASE_REPO}/releases/tag/${RS_TAG_PREFIX}${version}`;
 }
 
 /** 进度条（stderr，10% 一档，避免刷屏拖慢传输） */
@@ -194,8 +204,9 @@ function rsLatestPath(root = cacheRoot()) {
   return path.join(root, "rs", "latest.json");
 }
 
-function stripV(value) {
-  return String(value == null ? "" : value).replace(/^v/, "");
+/** 接受 0.1.0 / v0.1.0 / rs-v0.1.0，统一成裸版本号（环境变量与缓存用）。 */
+function normalizeRsVersion(value) {
+  return String(value == null ? "" : value).trim().replace(/^(?:rs-v|v)/, "");
 }
 
 function validRsName(value) {
@@ -219,7 +230,7 @@ function normalizeRsAssets(raw) {
 async function readRsCache(file) {
   try {
     const data = JSON.parse(await fs.promises.readFile(file, "utf8"));
-    const version = stripV(data && data.version);
+    const version = normalizeRsVersion(data && data.version);
     if (!validRsName(version)) return null;
     const checkedAt = Number(data.checkedAt);
     return {
@@ -248,8 +259,9 @@ async function writeRsCache(file, value) {
  * 解析 Rust 金丝雀版版本号。
  *
  * 优先级：REPLY9842_RS_VERSION > rs/latest.json（1 小时 TTL）> GitHub Releases
- * 列表 > RS_DEFAULT_VERSION。必须用列表接口而不是 /releases/latest：后者不返回
- * prerelease，而金丝雀版恰恰全是 prerelease。
+ * 列表 > RS_DEFAULT_VERSION。版本来自公开 Go 仓库里 rs-v* 前缀的 release；
+ * 必须用列表接口而不是 /releases/latest：后者不返回 prerelease，而金丝雀版
+ * 恰恰全是 prerelease。
  *
  * fetchImpl / now / cacheRoot 可注入，测试零网络。
  */
@@ -258,7 +270,7 @@ async function resolveRsVersion({
   now = Date.now,
   cacheRoot: root = cacheRoot(),
 } = {}) {
-  const fromEnv = stripV(process.env[RS_VERSION_ENV]);
+  const fromEnv = normalizeRsVersion(process.env[RS_VERSION_ENV]);
   if (validRsName(fromEnv)) {
     // assets 未知：环境变量只钉版本，不提供 Release 元数据
     return { version: fromEnv, assets: null, source: "env" };
@@ -291,13 +303,18 @@ async function resolveRsVersion({
       throw new Error(`HTTP ${res && res.status}`);
     }
 
-    // 响应是不可信数据：只读 tag_name 与 assets[].name，其余字段一概不碰
+    // 响应是不可信数据：只读 tag_name 与 assets[].name，其余字段一概不碰。
+    // GitHub 列表按发布时间倒序，第一个匹配 rs-v* 的非 draft 条目即最新；
+    // 普通 Go release（如 v0.7.3）不匹配前缀，绝不能被当成 rs 版本。
     const releases = await res.json();
     if (!Array.isArray(releases)) throw new Error("响应不是 release 列表");
-    const release = releases.find((r) => r && r.draft === false); // prerelease 允许
-    if (!release) throw new Error("没有非 draft 的 release");
+    const release = releases.find(
+      (r) => r && r.draft === false && typeof r.tag_name === "string" &&
+        r.tag_name.startsWith(RS_TAG_PREFIX),
+    ); // prerelease 允许
+    if (!release) throw new Error(`没有 ${RS_TAG_PREFIX}* 的非 draft release`);
 
-    const version = stripV(release.tag_name);
+    const version = release.tag_name.slice(RS_TAG_PREFIX.length);
     if (!validRsName(version)) {
       throw new Error(`非法 tag_name：${JSON.stringify(release.tag_name)}`);
     }
@@ -364,7 +381,7 @@ function usage(kind, channel = "go") {
     `reply9842 ${PKG.version} — RFC 9842 增量压缩隧道`,
     "",
     `通道: ${channel === "rs"
-      ? `rs（Rust 金丝雀版，https://github.com/${RS_REPO}）`
+      ? `rs（Rust 金丝雀版，https://github.com/${RS_RELEASE_REPO} 的 ${RS_TAG_PREFIX}* release）`
       : `go（稳定版，https://github.com/${REPO}）`}`,
     "",
     "用法:",
@@ -375,7 +392,7 @@ function usage(kind, channel = "go") {
     "缓存后不再重复下载。中断后再次运行会从断点续传（.part 落盘）。",
     "",
     "Rust 金丝雀通道（--rs）:",
-    `  仓库: https://github.com/${RS_REPO}`,
+    `  仓库: https://github.com/${RS_RELEASE_REPO}（tag 前缀 ${RS_TAG_PREFIX}）`,
     `  版本来源: ${RS_VERSION_ENV} > 本地缓存（1 小时）> GitHub Releases 列表 > ${RS_DEFAULT_VERSION}`,
     `  缓存路径: ${path.join(cacheRoot(), "rs", "<版本>")}`,
     "  注意: 金丝雀版允许破坏性变更；目前只有 darwin-arm64 产物",
@@ -475,7 +492,7 @@ async function ensureBinary(kind, version, options = {}) {
     if (channel === "rs") {
       process.stderr.write(
         `reply9842: 当前平台（${process.platform}/${process.arch}）没有 Rust 金丝雀版的 ${kind} 产物。\n` +
-          `请到 https://github.com/${RS_REPO}/releases 查看可用平台。\n`,
+          `请到 https://github.com/${RS_RELEASE_REPO}/releases 查看可用平台。\n`,
       );
     } else {
       process.stderr.write(
@@ -640,8 +657,9 @@ if (invokedAsEntry()) {
 
 module.exports = {
   RS_DEFAULT_VERSION,
+  RS_RELEASE_REPO,
   RS_RELEASES_API,
-  RS_REPO,
+  RS_TAG_PREFIX,
   RS_VERSION_ENV,
   artifactName,
   binaryPath,
