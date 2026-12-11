@@ -1104,9 +1104,10 @@ type Manager struct {
 	writeWindowHook   func() // 仅测试用：idem 写的 WriteAt→记账窗口
 	seedStageHook     func(phase string)
 	promoteWindowHook func()
-	seedCommitHook    func() // 仅测试用：merge 读完 cur、Store 之前
-	hydrateInsertHook func() // 仅测试用：Hydrate 装表提交之前
-	coldLoadHook      func() // 仅测试用：冷加载读完、插表之前
+	seedCommitHook    func()            // 仅测试用：merge 读完 cur、Store 之前
+	hydrateInsertHook func()            // 仅测试用：Hydrate 装表提交之前
+	coldLoadHook      func()            // 仅测试用：冷加载读完、插表之前
+	reapHook          func(it reapItem) // 仅测试用：reapOne unlink 之前
 
 	// reapDropped 因 m.closed 而丢弃的 reapItem 数（issue #6 的丢弃分支）。
 	//
@@ -1201,8 +1202,14 @@ func (m *Manager) endIdemWrite() {
 	m.idemCommitMu.RUnlock()
 }
 
-// reapOne 执行一次真实的 close + unlink（锁外）。
-func reapOne(it reapItem) {
+// reapOne 执行一次真实的 close + unlink（锁外）。返回该条目的文件是否
+// 已确认不存在（unlink 成功或本来就不存在）。
+//
+// 删除失败（如被占用）返回 false：调用方必须**保留 tomb**，否则
+// 「clearTomb ⇒ 文件已 unlink」的不变量被破坏，Hydrate/冷加载会把仍留在
+// 磁盘上的文件当成可用成品复活（最终复核 MINOR-1）。失败的文件留给下次
+// 启动快照/prune 兜底。
+func reapOne(it reapItem) bool {
 	if it.done != nil {
 		defer close(it.done)
 	}
@@ -1211,13 +1218,13 @@ func reapOne(it reapItem) {
 		_ = it.f.Close()
 	}
 	if it.path == "" {
-		return
+		return true
 	}
 	if err := os.Remove(it.path); err != nil && !os.IsNotExist(err) {
-		// 删除失败（如被占用）不是致命错误：文件由后续维护扫描兜底。
-		return
+		return false
 	}
 	_ = os.Remove(strings.TrimSuffix(it.path, ".dat") + ".meta")
+	return true
 }
 
 // closeCursorTimeout 单次游标关闭的兜底上限。
@@ -1268,16 +1275,24 @@ func (m *Manager) reapLoop() {
 	defer close(m.reapDone)
 	const batch = 64
 	for it := range m.reap {
-		reapOne(it)
-		m.clearTomb(it.key)
+		if m.reapHook != nil {
+			m.reapHook(it) // 仅测试用：unlink 前的确定性交错点
+		}
+		if reapOne(it) {
+			m.clearTomb(it.key)
+		}
 		for i := 1; i < batch; i++ {
 			select {
 			case more, ok := <-m.reap:
 				if !ok {
 					return
 				}
-				reapOne(more)
-				m.clearTomb(more.key)
+				if m.reapHook != nil {
+					m.reapHook(more)
+				}
+				if reapOne(more) {
+					m.clearTomb(more.key)
+				}
 			case <-time.After(20 * time.Millisecond):
 				i = batch // 空闲时尽快回到阻塞收包
 			}
@@ -1314,6 +1329,7 @@ type Options struct {
 	seedCommitHook    func()
 	hydrateInsertHook func()
 	coldLoadHook      func()
+	reapHook          func(it reapItem)
 }
 
 // defaultStaleActive 活跃条目的僵尸阈值。
@@ -1358,6 +1374,7 @@ func New(opt Options) (*Manager, error) {
 		seedCommitHook:    opt.seedCommitHook,
 		hydrateInsertHook: opt.hydrateInsertHook,
 		coldLoadHook:      opt.coldLoadHook,
+		reapHook:          opt.reapHook,
 	}
 	go m.reapLoop()
 	// 启动阶段不碰幂等区（2026-11-16 重写）。
@@ -1748,13 +1765,24 @@ func (m *Manager) hydrateOne(name string) (*Entry, bool) {
 		os.Remove(metaPath)
 		return nil, false
 	}
+	var key [32]byte
+	copy(key[:], rawKey)
+	// 墓碑优先：淘汰可能发生在 Hydrate 取 epoch 快照**之前**，此时插入点的
+	// epoch 复查看不出变化；唯一剩下的守卫是 tomb，而异步 reap 又可能在
+	// 「本函数读完文件、装表之前」完成 unlink 并清掉 tomb。只靠插入点查
+	// tomb 不够，必须在解出完整 key 后、stat .dat 之前再查一次（与
+	// loadIdemByKey 同型，最终复核 BLOCKER）。
+	m.mu.Lock()
+	_, dead := m.tomb[key]
+	m.mu.Unlock()
+	if dead {
+		return nil, false
+	}
 	st, serr := os.Stat(path) // stat 而不是 open：不占 fd
 	if serr != nil {
 		return nil, false
 	}
 
-	var key [32]byte
-	copy(key[:], rawKey)
 	e := &Entry{
 		Key: key, mgr: m, path: path,
 		state: StateComplete, inIdem: true, // 重启后不知上游状态，保守标记 Complete
@@ -1859,7 +1887,11 @@ func (m *Manager) Acquire(key [32]byte) (*Entry, bool, error) {
 
 	// 冷查要读 sidecar + stat 数据文件，不持 m.mu（否则会串行化所有并发 Acquire）。
 	epoch := m.idemEpoch.Load()
-	if e, ok := m.loadIdemByKey(key); ok {
+	for attempt := 0; ; attempt++ {
+		e, ok := m.loadIdemByKey(key)
+		if !ok {
+			break
+		}
 		// 仅测试用：读文件后、插表前的确定性交错点（MAJOR-2 回归）。
 		if m.coldLoadHook != nil {
 			m.coldLoadHook()
@@ -1876,13 +1908,8 @@ func (m *Manager) Acquire(key [32]byte) (*Entry, bool, error) {
 			return cur, true, nil
 		}
 		_, dead := m.tomb[key]
-		if m.idemEpoch.Load() != epoch || dead {
-			// 读文件期间该 key 已被淘汰/扣账（tomb 也可能已被 reap 清掉），
-			// 这份快照不能再插回表里，否则会复活幽灵条目（MAJOR-2）。
-			// 按 miss 处理，继续走下面新建 tmp 的路径。
-			m.mu.Unlock()
-			e.Close()
-		} else {
+		epochChanged := m.idemEpoch.Load() != epoch
+		if !epochChanged && !dead {
 			m.entries[key] = e
 			e.elem = m.idemLRU.PushFront(e)
 			// seed 未被成功采纳时冷加载也要补记账，理由同 Hydrate（B2）。
@@ -1894,6 +1921,18 @@ func (m *Manager) Acquire(key [32]byte) (*Entry, bool, error) {
 			m.mu.Unlock()
 			return e, true, nil
 		}
+		m.mu.Unlock()
+		e.Close()
+		if dead {
+			break // 本 key 真的被淘汰：按 miss 处理，回落新建 tmp
+		}
+		if attempt > 0 {
+			break // 只重试一次，避免连续无关淘汰时反复读盘
+		}
+		// epoch 是全局代数：无关 key 的淘汰也会让它变化。本 key 的 tomb 为空，
+		// 说明它很可能没被淘汰；刷新快照后重试一次冷加载，避免误判 miss 后
+		// 建出空 tmp 遮挡完好的 idem 文件（最终复核 MINOR-2）。
+		epoch = m.idemEpoch.Load()
 	}
 
 	// 锁内只查表；OpenFile 在锁外（2026-12-04 审计发现）。
