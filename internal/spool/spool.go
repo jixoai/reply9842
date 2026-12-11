@@ -1035,8 +1035,23 @@ type reapItem struct {
 	done chan struct{} // 测试用：处理完关闭；生产路径为 nil
 }
 
-// enqueueReap 把删除工作交给后台。绝不阻塞调用方。
+// enqueueReap 把删除工作交给后台。绝不阻塞调用方。**调用方必须持有 m.mu**
+// （当前唯一调用点 removeLocked 满足）。
+//
+// 关闭竞态（issue #6）：m.reap 由 Close 在 m.mu 内关闭，本函数也在 m.mu 内
+// 检查 m.closed 并投递，两者被同一把锁串行化，不存在「发送方通过 closed
+// 检查后、Close 立刻关 channel」的窗口：
+//   - 看到 closed=false：Close 还没拿到锁，channel 必然未关闭；
+//   - 看到 closed=true：Close 已置位，直接丢弃，绝不发送。
+//
+// 旧实现在锁外 close(m.reap)，而 startupMaintenance 的淘汰（按分片拿锁、
+// 不整体持有 m.mu）恰好在 close 之后走到这里 → panic: send on closed channel。
+// 丢弃是安全的：条目已从索引/预算中移除，tomb 也已在 removeLocked 里留下，
+// 文件留给下次启动清理（tmp 快照 / prune）兜底。
 func (m *Manager) enqueueReap(it reapItem) {
+	if m.closed {
+		return
+	}
 	if it.path == "" && it.f == nil && it.cur == nil && it.e == nil {
 		return
 	}
@@ -1835,7 +1850,7 @@ func (m *Manager) promote(e *Entry, to State) error {
 //
 // 为什么要分片：历史上 evictLocked 一次可能淘汰上千条（7970 条目的 idem 区
 // 收紧预算时），单次持锁时间是 O(淘汰数)，把 clearTomb/Acquire 全部堵住
-//（2026-12-03 事故）。分片后单次持锁上限固定。
+// （2026-12-03 事故）。分片后单次持锁上限固定。
 func (m *Manager) evictOutsideLock() {
 	const sliceSize = 64
 	for i := 0; i < 1000; i++ { // 上限 1000 片，防失控
@@ -1977,12 +1992,24 @@ func (m *Manager) evictAndWait(key [32]byte) {
 }
 
 // flushReap 等待 reap 队列排空（测试用）。
+//
+// 与 Close 用同一把锁串行化：Close 在 m.mu 内关闭 m.reap，这里也在 m.mu 内
+// 投递，避免测试在 Close 之后/并发调用时同样撞上 send on closed channel。
+// 发送是 select/default 非阻塞的，持锁投递不会等 reapLoop；等 done 前必须先
+// 释放锁，否则 reapLoop 的 clearTomb 会与这里互等。
 func (m *Manager) flushReap() {
 	done := make(chan struct{})
+	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return
+	}
 	select {
 	case m.reap <- reapItem{done: done}:
+		m.mu.Unlock()
 		<-done
 	default:
+		m.mu.Unlock()
 	}
 }
 
@@ -2151,8 +2178,13 @@ func (m *Manager) Close() error {
 		e.closed = true
 		e.mu.Unlock()
 	}
-	m.mu.Unlock()
+	// close 必须在 m.mu 内：enqueueReap 由 removeLocked 在 m.mu 内调用并先
+	// 检查 m.closed。两者共用这把锁，才不会出现「发送方刚通过检查、Close
+	// 就关闭 channel」的窗口（issue #6：startupMaintenance 的淘汰在 Close
+	// 之后投递 → panic: send on closed channel）。投递都是 select/default
+	// 非阻塞的，持锁 close 不会等待任何发送方。
 	close(m.reap)
+	m.mu.Unlock()
 	// 等 reap 队列真正排空。不逐条 close fd 的取舍仍然成立（上面那段注释讲的
 	// 卡顿风险没变），但「删完」必须等：否则删了一半的文件会让调用方
 	// （测试的 TempDir 清理、蓝绿的目录交接）看到非空目录。
