@@ -45,7 +45,11 @@ const RS_TAG_PREFIX = "rs-v";
 // 版本发现失败会静默退回默认版本，所以宁可一次拿全。
 const RS_RELEASES_API = `https://api.github.com/repos/${RS_RELEASE_REPO}/releases?per_page=100`;
 const RS_VERSION_ENV = "REPLY9842_RS_VERSION";
-const RS_DEFAULT_VERSION = "0.1.0";
+// 兜底版本：GitHub API 不可达且无本地缓存时用它。国内 api.github.com 常被墙，
+// 这条路径会长期生效，所以必须与公开镜像上真实存在的 rs-v<version> 对齐
+// （当前对应 rs 仓库 v0.2.0，镜像为公开 Go 仓库的 rs-v0.2.0），并随金丝雀版本
+// 一起往前推——钉在旧版会让用户永远跑不到新二进制。
+const RS_DEFAULT_VERSION = "0.2.0";
 const RS_CACHE_TTL_MS = 60 * 60 * 1000;
 // API 超时必须覆盖响应体：只计时响应头的话，body 卡住会让 --rs 无限等待
 const RS_API_TIMEOUT_MS = 2000;
