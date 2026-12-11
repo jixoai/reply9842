@@ -41,8 +41,26 @@ on:
   push:
     tags:
       - "v*"
-  # 手动预演：只构建 + 测，不建 release、不发 npm
+  # 手动触发：默认只构建 + 测；publish_npm=true 时额外发 npm 金丝雀包
+  # （两者都不建 release、不推镜像——那些步骤仍由 refs/tags/v* 门控）
   workflow_dispatch:
+    inputs:
+      publish_npm:
+        description: "发布 npm 包（OIDC Trusted Publishing）"
+        type: boolean
+        default: false
+      npm_version:
+        description: "npm 包版本，例如 0.7.4-next.0"
+        type: string
+        required: false
+      npm_dist_tag:
+        description: "npm dist-tag（next / latest / ...）"
+        type: string
+        default: "next"
+      binary_version:
+        description: "Go 二进制版本（缺省时删除 package.json 的 binaryVersion，跟随包版本）"
+        type: string
+        required: false
 
 permissions:
   contents: write
@@ -452,6 +470,79 @@ jobs:
         run: |
           rm -f ~/.npmrc .npmrc 2>/dev/null || true
           npm publish --provenance --access public --loglevel verbose
+
+  # ── npm 金丝雀（手动 workflow_dispatch）─────────────────────────────────
+  # 为什么不复用上面的 npm job：它的 if 绑死在 refs/tags/v*，而金丝雀包恰恰
+  # 要在**没有新 tag** 时发布（Go 的 v0.7.4 还不存在，0.7.4-next.0 只能靠
+  # binaryVersion 锚定 0.7.3）；workflow_dispatch 的 ref 是分支，不是 tag。
+  #
+  # 为什么单独成 job 仍满足 Trusted Publisher：npm 侧绑定的是「仓库 + workflow
+  # 文件名 + environment」，不区分 job 名；同文件里的第二个 job 只要带
+  # environment: npm-publish，OIDC token 的 workflow/environment claim 就一致，
+  # 无需新建 workflow 文件，也无需本地 npm 凭据。
+  npm-canary:
+    name: Publish npm canary
+    if: github.event_name == 'workflow_dispatch' && inputs.publish_npm
+    environment: npm-publish
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write               # OIDC 必需
+    steps:
+      - uses: actions/checkout@v4
+
+      # 与上面的 npm job 同理：不传 registry-url，避免 setup-node 写入
+      # NODE_AUTH_TOKEN，让 npm 走 Basic Auth 而不是 OIDC（实测 E404）。
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Upgrade npm (Trusted Publishing 需要 CLI 11+)
+        run: npm install -g npm@latest
+
+      # 纯引导器包：files 只含 bin/lib/README/LICENSE，npm/vendor 不参与发布，
+      # 所以这里刻意不下载 build artifact，版本完全由 dispatch 输入决定。
+      - name: Set version
+        working-directory: npm
+        env:
+          NPM_VERSION: ${{ inputs.npm_version }}
+          BINARY_VERSION: ${{ inputs.binary_version }}
+        run: |
+          node -e '
+            const fs = require("fs");
+            const p = JSON.parse(fs.readFileSync("package.json", "utf8"));
+            const v = (process.env.NPM_VERSION || "").trim();
+            if (!/^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$/.test(v)) {
+              console.error("npm_version 不合法（实际值：" + JSON.stringify(v) + "）");
+              process.exit(1);
+            }
+            p.version = v;
+            const bv = (process.env.BINARY_VERSION || "").trim();
+            if (bv) {
+              p.binaryVersion = bv;
+            } else {
+              delete p.binaryVersion;   // 留空则跟随包版本
+            }
+            fs.writeFileSync("package.json", JSON.stringify(p, null, 2) + "\n");
+            console.log("version ->", p.version);
+            console.log("binaryVersion ->", p.binaryVersion || "(unset)");
+          '
+
+      - name: Prepare package
+        run: |
+          set -euo pipefail
+          cp README.md LICENSE npm/
+
+      - name: Publish
+        working-directory: npm
+        env:
+          NPM_DIST_TAG: ${{ inputs.npm_dist_tag }}
+        # 环境里绝不能有 NODE_AUTH_TOKEN（哪怕空串）：npm 会认为已有凭据配置，
+        # OIDC 分支被跳过。同时清掉可能残留的 .npmrc。
+        run: |
+          rm -f ~/.npmrc .npmrc 2>/dev/null || true
+          npm publish --provenance --access public --tag "$NPM_DIST_TAG" --loglevel verbose
 
   # ── Docker 镜像（服务端一键部署）─────────────────────────────────────────
   #
