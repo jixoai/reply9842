@@ -124,7 +124,9 @@ function classifyResponse({ status, existingBytes, headers }) {
     };
   }
 
-  throw new Error(`HTTP ${status}`);
+  // 附带 status：上层需要区分「缺产物(404/410)」与网络/磁盘故障，
+  // 只解析 message 字符串太脆（代理还可能改写错误体）。
+  throw Object.assign(new Error(`HTTP ${status}`), { status });
 }
 
 /** 字节数校验。不一致要报错，不能静默接受半截文件。 */

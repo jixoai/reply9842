@@ -22,6 +22,7 @@
 const fs = require("node:fs");
 const path = require("node:path");
 const os = require("node:os");
+const crypto = require("node:crypto");
 const { spawn } = require("node:child_process");
 
 const PKG = require("../package.json");
@@ -40,10 +41,14 @@ const KINDS = ["cli", "gui", "server"];
 // 返回 404，npm 用户没有凭据，公开包不能从它下载。
 const RS_RELEASE_REPO = "jixoai/reply9842";
 const RS_TAG_PREFIX = "rs-v";
-const RS_RELEASES_API = `https://api.github.com/repos/${RS_RELEASE_REPO}/releases`;
+// per_page=100：默认一页 30 条，rs-v* 混在大量 Go release 里时可能翻不到；
+// 版本发现失败会静默退回默认版本，所以宁可一次拿全。
+const RS_RELEASES_API = `https://api.github.com/repos/${RS_RELEASE_REPO}/releases?per_page=100`;
 const RS_VERSION_ENV = "REPLY9842_RS_VERSION";
 const RS_DEFAULT_VERSION = "0.1.0";
 const RS_CACHE_TTL_MS = 60 * 60 * 1000;
+// API 超时必须覆盖响应体：只计时响应头的话，body 卡住会让 --rs 无限等待
+const RS_API_TIMEOUT_MS = 2000;
 // 版本与资产名都会拼进 URL / 缓存路径，来自网络或环境变量时必须先过白名单
 const RS_NAME_RE = /^[0-9A-Za-z][0-9A-Za-z.+_-]*$/;
 
@@ -247,12 +252,22 @@ async function readRsCache(file) {
 async function writeRsCache(file, value) {
   try {
     await fs.promises.mkdir(path.dirname(file), { recursive: true });
-    const tmp = `${file}.tmp`;
+    // pid + 随机后缀：并发启动的多个 --rs 不能同时写同一个 tmp inode，
+    // 否则 rename 后可能互相覆盖出半截/错位内容。
+    const tmp = `${file}.${process.pid}.${crypto.randomBytes(6).toString("hex")}.tmp`;
     await fs.promises.writeFile(tmp, JSON.stringify(value) + "\n");
     await fs.promises.rename(tmp, file); // 原子替换，并发启动不会读到半截 JSON
   } catch {
     /* 缓存只是优化，写不进去不影响本次运行 */
   }
+}
+
+/** 从异常里取一句人话：优先 message，其次异常类型，最后兜底。 */
+function errorReason(cause) {
+  if (!cause) return "未知错误";
+  if (typeof cause.message === "string" && cause.message.trim()) return cause.message;
+  if (typeof cause.name === "string" && cause.name) return cause.name;
+  return typeof cause;
 }
 
 /**
@@ -264,6 +279,9 @@ async function writeRsCache(file, value) {
  * 恰恰全是 prerelease。
  *
  * fetchImpl / now / cacheRoot 可注入，测试零网络。
+ *
+ * 失败不抛：退回缓存或默认版本，并通过返回值的 warning 字段让 main 打印
+ * 一行可操作提示。静默钉死默认版本会让用户以为「最新版就是这样」。
  */
 async function resolveRsVersion({
   fetchImpl = globalThis.fetch,
@@ -279,26 +297,24 @@ async function resolveRsVersion({
   const file = rsLatestPath(root);
   const cached = await readRsCache(file);
   const nowMs = now();
-  if (cached && nowMs - cached.checkedAt < RS_CACHE_TTL_MS) {
+  // checkedAt 在未来（时钟回拨 / 缓存被改）视为过期：负年龄绝不能算新鲜
+  if (
+    cached &&
+    cached.checkedAt <= nowMs &&
+    nowMs - cached.checkedAt < RS_CACHE_TTL_MS
+  ) {
     return cached;
   }
 
-  const checkedAt = now();
   try {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(new Error("timeout")), 2000);
-    let res;
-    try {
-      res = await fetchImpl(RS_RELEASES_API, {
-        headers: {
-          "User-Agent": `reply9842-npm/${PKG.version}`,
-          Accept: "application/vnd.github+json",
-        },
-        signal: controller.signal,
-      });
-    } finally {
-      clearTimeout(timer);
-    }
+    // AbortSignal.timeout 连 body 一起管：json() 卡住同样会在 2 秒后中止
+    const res = await fetchImpl(RS_RELEASES_API, {
+      headers: {
+        "User-Agent": `reply9842-npm/${PKG.version}`,
+        Accept: "application/vnd.github+json",
+      },
+      signal: AbortSignal.timeout(RS_API_TIMEOUT_MS),
+    });
     if (!res || res.ok === false || (typeof res.status === "number" && res.status >= 400)) {
       throw new Error(`HTTP ${res && res.status}`);
     }
@@ -308,47 +324,86 @@ async function resolveRsVersion({
     // 普通 Go release（如 v0.7.3）不匹配前缀，绝不能被当成 rs 版本。
     const releases = await res.json();
     if (!Array.isArray(releases)) throw new Error("响应不是 release 列表");
-    const release = releases.find(
-      (r) => r && r.draft === false && typeof r.tag_name === "string" &&
-        r.tag_name.startsWith(RS_TAG_PREFIX),
-    ); // prerelease 允许
-    if (!release) throw new Error(`没有 ${RS_TAG_PREFIX}* 的非 draft release`);
+    const release = releases.find((r) => {
+      if (!r || r.draft !== false || typeof r.tag_name !== "string") return false;
+      if (!r.tag_name.startsWith(RS_TAG_PREFIX)) return false;
+      // 非法版本号直接跳过、继续找下一条：一条脏 tag 不该让整次解析失败
+      return validRsName(r.tag_name.slice(RS_TAG_PREFIX.length));
+    }); // prerelease 允许
+    if (!release) throw new Error(`没有合法的 ${RS_TAG_PREFIX}* 非 draft release`);
 
     const version = release.tag_name.slice(RS_TAG_PREFIX.length);
-    if (!validRsName(version)) {
-      throw new Error(`非法 tag_name：${JSON.stringify(release.tag_name)}`);
-    }
 
     const fresh = {
       version,
       assets: normalizeRsAssets(release.assets),
-      checkedAt,
+      checkedAt: now(),
       source: "github",
     };
     await writeRsCache(file, fresh);
     return fresh;
-  } catch {
+  } catch (e) {
     // 刷新失败不能让 --rs 不可用：国内 api.github.com 常被墙，过期缓存也比没有强
-    if (cached) return cached;
+    if (cached) {
+      // 把 checkedAt 推到当前时间：失败结果也缓存一个 TTL，避免每次 --rs
+      // 都白等 2 秒；version/assets/source 语义保持不变。
+      const stale = { ...cached, checkedAt: now() };
+      await writeRsCache(file, stale);
+      return {
+        ...stale,
+        warning: `reply9842: 版本发现失败，沿用缓存 v${cached.version}（可能不是最新）。`,
+      };
+    }
 
     const fallback = {
       version: RS_DEFAULT_VERSION,
       assets: [],
-      checkedAt,
+      checkedAt: now(),
       source: "fallback",
     };
     // 把 fallback 也写进缓存，避免每次 --rs 都白等 2 秒；下次成功刷新会覆盖
     await writeRsCache(file, fallback);
-    return fallback;
+    return {
+      ...fallback,
+      warning:
+        `reply9842: 无法获取 Rust 金丝雀版的最新版本（${errorReason(e)}），` +
+        `本次使用默认 v${RS_DEFAULT_VERSION}；可用 ${RS_VERSION_ENV} 指定。`,
+    };
   }
 }
 
+/**
+ * 「已知 Release 资产列表且不含该文件」的预检提示。
+ *
+ * 只允许在 assets 可信（来自环境变量之外的 Release 元数据）时调用；下载阶段的
+ * 任何异常都不能走这里，否则网络失败/磁盘满会被误报成「没有这个产物」。
+ */
 function rsMissingArtifact(name, version, assets) {
   const lines = [`reply9842: Rust 金丝雀版 v${version} 没有 ${name}。`];
   if (Array.isArray(assets) && assets.length > 0) {
     lines.push(`  可用产物：${assets.join(", ")}（来自 Release 元数据）`);
   }
   lines.push("  或改用 Go 版：去掉 --rs");
+  lines.push(`  Release: ${rsReleaseTagUrl(version)}`);
+  return lines.join("\n") + "\n";
+}
+
+/**
+ * 下载阶段失败的提示：真实原因 + 手动兜底路径。
+ *
+ * 必须把 catch 到的错误传进来。否则用户会把网络不通、镜像全挂、SHA256
+ * 不匹配、磁盘满统统理解成「这个版本没有产物」而放弃。
+ */
+function rsDownloadFailed({ name, version, url, dest, cause }) {
+  const lines = [`reply9842: 下载失败：Rust 金丝雀版 v${version} 的 ${name}。`];
+  // 404/410 且 assets 未知时，缺产物只是可能性之一，措辞保留「可能」
+  if (cause && (cause.status === 404 || cause.status === 410)) {
+    lines.push(`  可能原因：该版本可能没有此产物（HTTP ${cause.status}）。`);
+  }
+  lines.push(`  错误：${errorReason(cause)}`);
+  lines.push(`  手动下载：${url}`);
+  lines.push(`  放到：${dest}`);
+  lines.push(`  镜像加速：${MIRROR_ENV}=https://gh-proxy.com/ npx reply9842 --rs`);
   lines.push(`  Release: ${rsReleaseTagUrl(version)}`);
   return lines.join("\n") + "\n";
 }
@@ -377,8 +432,13 @@ function usage(kind, channel = "go") {
     gui: "reply9842-gui [参数...]",
     server: "reply9842-server [参数...]",
   };
-  process.stderr.write([
+  const lines = [
     `reply9842 ${PKG.version} — RFC 9842 增量压缩隧道`,
+    // 金丝雀 npm 包用 binaryVersion 锚定真实 Go release；不提示的话用户会
+    // 看到 0.7.4-next.0 却实际跑 0.7.3 的二进制
+    ...(channel === "go" && binaryVersion() !== PKG.version
+      ? [`Go 二进制版本: ${binaryVersion()}`]
+      : []),
     "",
     `通道: ${channel === "rs"
       ? `rs（Rust 金丝雀版，https://github.com/${RS_RELEASE_REPO} 的 ${RS_TAG_PREFIX}* release）`
@@ -415,7 +475,8 @@ function usage(kind, channel = "go") {
     "",
     `缓存目录: ${cacheRoot()}`,
     "",
-  ].join("\n"));
+  ];
+  process.stderr.write(lines.join("\n"));
 }
 
 /** 根据调用名或首参数决定 kind */
@@ -436,6 +497,15 @@ function resolveKind(argv, argv1 = process.argv[1]) {
  * 一句莫名其妙的 Go flag 报错，所以这里直接拦下并给可操作提示。
  */
 function parseArgs(argv, argv1 = process.argv[1]) {
+  // --rs=xxx 不是受支持的写法：底层二进制没有 --rs，静默当普通参数转发只会
+  // 得到一句莫名其妙的 Go flag 报错。
+  const rsEq = argv.find((a) => typeof a === "string" && a.startsWith("--rs="));
+  if (rsEq) {
+    return {
+      error: `不支持 ${rsEq} 这种 = 形式，请写 --rs（如 reply9842 --rs cli）。`,
+    };
+  }
+
   const rsIndex = argv.indexOf("--rs");
   if (rsIndex === -1) {
     const { kind, args } = resolveKind(argv, argv1);
@@ -551,9 +621,9 @@ async function ensureBinary(kind, version, options = {}) {
         `${expectedSha256 ? "，SHA256 已校验" : ""}）\n`,
     );
     return dest;
-  } catch {
+  } catch (e) {
     if (channel === "rs") {
-      process.stderr.write("\n" + rsMissingArtifact(name, version, assets));
+      process.stderr.write("\n" + rsDownloadFailed({ name, version, url, dest, cause: e }));
     } else {
       process.stderr.write(
         `\nreply9842: 下载失败。\n` +
@@ -588,6 +658,8 @@ async function main(argv = process.argv.slice(2)) {
   if (channel === "rs") {
     rsInfo = await resolveRsVersion();
     version = rsInfo.version;
+    // 版本发现降级时必须让用户看见：静默用默认/旧版本会让人误以为已是最新
+    if (rsInfo.warning) process.stderr.write(rsInfo.warning + "\n");
   }
 
   const bin = await ensureBinary(kind, version, {
@@ -675,6 +747,8 @@ module.exports = {
   releaseUrl,
   resolveKind,
   resolveRsVersion,
+  rsDownloadFailed,
   rsLatestPath,
+  rsMissingArtifact,
   usage,
 };

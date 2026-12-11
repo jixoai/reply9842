@@ -467,9 +467,19 @@ jobs:
         working-directory: npm
         # 环境里绝不能有 NODE_AUTH_TOKEN（哪怕空串）：npm 会认为已有凭据配置，
         # OIDC 分支被跳过。同时清掉可能残留的 .npmrc。
+        #
+        # dist-tag 按版本自动选择：v*-next 这类预发布 tag 的版本号含 "-"，
+        # `npm publish` 对预发布版本要求显式 --tag（默认 latest 会被拒绝），
+        # 所以预发布一律发 next；正式版本发 latest。
         run: |
           rm -f ~/.npmrc .npmrc 2>/dev/null || true
-          npm publish --provenance --access public --loglevel verbose
+          version="$(node -p 'require("./package.json").version')"
+          case "$version" in
+            *-*) dist_tag=next ;;
+            *)   dist_tag=latest ;;
+          esac
+          echo "publish version=$version dist-tag=$dist_tag"
+          npm publish --provenance --access public --tag "$dist_tag" --loglevel verbose
 
   # ── npm 金丝雀（手动 workflow_dispatch）─────────────────────────────────
   # 为什么不复用上面的 npm job：它的 if 绑死在 refs/tags/v*，而金丝雀包恰恰

@@ -240,10 +240,14 @@ test("416 且已有字节等于总长 → complete（.part 其实已完整）", 
   assert.strictEqual(plan.action, "complete");
 });
 
-test("其它状态码 → 抛错", () => {
+test("其它状态码 → 抛错，且错误附带 status 供上层区分缺产物", () => {
   assert.throws(
     () => classifyResponse({ status: 404, existingBytes: 0, headers: mkHeaders({}) }),
-    /HTTP 404/,
+    (e) => /HTTP 404/.test(e.message) && e.status === 404,
+  );
+  assert.throws(
+    () => classifyResponse({ status: 503, existingBytes: 0, headers: mkHeaders({}) }),
+    (e) => /HTTP 503/.test(e.message) && e.status === 503,
   );
 });
 
