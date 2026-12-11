@@ -31,6 +31,18 @@ const { downloadArtifact, fetchChecksums, tempPath } = require("./download");
 const REPO = "jixoai/reply9842";
 const KINDS = ["cli", "gui", "server"];
 
+// ---- Rust 金丝雀通道（--rs）常量 ----
+//
+// 金丝雀版与 Go 稳定版是两个仓库、两套 release，但资产文件名完全相同
+// （cli-darwin-arm64 等），所以通道也必须贯穿缓存路径与下载 URL，不能只换仓库。
+const RS_REPO = "jixoai/reply9842-rs";
+const RS_RELEASES_API = `https://api.github.com/repos/${RS_REPO}/releases`;
+const RS_VERSION_ENV = "REPLY9842_RS_VERSION";
+const RS_DEFAULT_VERSION = "0.1.0";
+const RS_CACHE_TTL_MS = 60 * 60 * 1000;
+// 版本与资产名都会拼进 URL / 缓存路径，来自网络或环境变量时必须先过白名单
+const RS_NAME_RE = /^[0-9A-Za-z][0-9A-Za-z.+_-]*$/;
+
 // ---- 平台解析 ----
 
 function goos() {
@@ -58,7 +70,9 @@ function goarch() {
 }
 
 /** 产物名，与 release.yml 的命名严格一致 */
-function artifactName(kind) {
+function artifactName(kind, channel = "go") {
+  // Rust GUI 是 nsh 的 .app 包，不是单文件可执行，rs 通道任何平台都没有 GUI 产物
+  if (channel === "rs" && kind === "gui") return null;
   const o = goos();
   const a = goarch();
   if (!o || !a) return null;
@@ -81,20 +95,44 @@ function cacheRoot() {
   return path.join(base, "reply9842");
 }
 
-function binaryPath(kind, version) {
-  const name = artifactName(kind);
+function binaryPath(kind, version, channel = "go") {
+  const name = artifactName(kind, channel);
   if (!name) return null;
-  return path.join(cacheRoot(), version, name);
+  // go：<cacheRoot>/<version>/<name>；rs：<cacheRoot>/rs/<version>/<name>。
+  // 必须隔离：两个仓库的资产文件名完全相同，共用路径会静默执行错的二进制。
+  const base = channel === "rs"
+    ? path.join(cacheRoot(), "rs", version)
+    : path.join(cacheRoot(), version);
+  return path.join(base, name);
+}
+
+/**
+ * Go 通道实际要下载的版本。
+ *
+ * 金丝雀 npm 包（如 0.7.4-next.0）对应的 Go release 可能尚不存在，此时在
+ * package.json 里用 binaryVersion 锚定到最近的真实 release，避免 404；
+ * 正常 tag 发布没有这个字段，行为与「跟随 npm 包版本」完全一致。
+ */
+function binaryVersion() {
+  return PKG.binaryVersion || PKG.version;
 }
 
 // ---- 下载 ----
 
-function releaseUrl(version, name) {
-  return `https://github.com/${REPO}/releases/download/v${version}/${name}`;
+function repoForChannel(channel) {
+  return channel === "rs" ? RS_REPO : REPO;
 }
 
-function checksumsUrl(version) {
-  return `https://github.com/${REPO}/releases/download/v${version}/SHA256SUMS.txt`;
+function releaseUrl(version, name, channel = "go") {
+  return `https://github.com/${repoForChannel(channel)}/releases/download/v${version}/${name}`;
+}
+
+function checksumsUrl(version, channel = "go") {
+  return `https://github.com/${repoForChannel(channel)}/releases/download/v${version}/SHA256SUMS.txt`;
+}
+
+function rsReleaseTagUrl(version) {
+  return `https://github.com/${RS_REPO}/releases/tag/v${version}`;
 }
 
 /** 进度条（stderr，10% 一档，避免刷屏拖慢传输） */
@@ -150,6 +188,154 @@ async function downloadWithMirrors(url, dest, { prefixes, expectedSha256 } = {})
   }
 }
 
+// ---- Rust 金丝雀版版本解析 ----
+
+function rsLatestPath(root = cacheRoot()) {
+  return path.join(root, "rs", "latest.json");
+}
+
+function stripV(value) {
+  return String(value == null ? "" : value).replace(/^v/, "");
+}
+
+function validRsName(value) {
+  return typeof value === "string" && RS_NAME_RE.test(value);
+}
+
+/**
+ * 只保留合法的资产名：整份 assets 来自网络，不能直接拼进路径。
+ * 同时接受 API 的 [{name}] 与缓存里的 ["name"] 两种形态。
+ */
+function normalizeRsAssets(raw) {
+  if (!Array.isArray(raw)) return [];
+  return raw
+    .map((a) => {
+      if (typeof a === "string") return a;
+      return a && typeof a.name === "string" ? a.name : null;
+    })
+    .filter((name) => name && validRsName(name));
+}
+
+async function readRsCache(file) {
+  try {
+    const data = JSON.parse(await fs.promises.readFile(file, "utf8"));
+    const version = stripV(data && data.version);
+    if (!validRsName(version)) return null;
+    const checkedAt = Number(data.checkedAt);
+    return {
+      version,
+      assets: normalizeRsAssets(data.assets),
+      checkedAt: Number.isFinite(checkedAt) ? checkedAt : 0,
+      source: typeof data.source === "string" ? data.source : "cache",
+    };
+  } catch {
+    return null;
+  }
+}
+
+async function writeRsCache(file, value) {
+  try {
+    await fs.promises.mkdir(path.dirname(file), { recursive: true });
+    const tmp = `${file}.tmp`;
+    await fs.promises.writeFile(tmp, JSON.stringify(value) + "\n");
+    await fs.promises.rename(tmp, file); // 原子替换，并发启动不会读到半截 JSON
+  } catch {
+    /* 缓存只是优化，写不进去不影响本次运行 */
+  }
+}
+
+/**
+ * 解析 Rust 金丝雀版版本号。
+ *
+ * 优先级：REPLY9842_RS_VERSION > rs/latest.json（1 小时 TTL）> GitHub Releases
+ * 列表 > RS_DEFAULT_VERSION。必须用列表接口而不是 /releases/latest：后者不返回
+ * prerelease，而金丝雀版恰恰全是 prerelease。
+ *
+ * fetchImpl / now / cacheRoot 可注入，测试零网络。
+ */
+async function resolveRsVersion({
+  fetchImpl = globalThis.fetch,
+  now = Date.now,
+  cacheRoot: root = cacheRoot(),
+} = {}) {
+  const fromEnv = stripV(process.env[RS_VERSION_ENV]);
+  if (validRsName(fromEnv)) {
+    // assets 未知：环境变量只钉版本，不提供 Release 元数据
+    return { version: fromEnv, assets: null, source: "env" };
+  }
+
+  const file = rsLatestPath(root);
+  const cached = await readRsCache(file);
+  const nowMs = now();
+  if (cached && nowMs - cached.checkedAt < RS_CACHE_TTL_MS) {
+    return cached;
+  }
+
+  const checkedAt = now();
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(new Error("timeout")), 2000);
+    let res;
+    try {
+      res = await fetchImpl(RS_RELEASES_API, {
+        headers: {
+          "User-Agent": `reply9842-npm/${PKG.version}`,
+          Accept: "application/vnd.github+json",
+        },
+        signal: controller.signal,
+      });
+    } finally {
+      clearTimeout(timer);
+    }
+    if (!res || res.ok === false || (typeof res.status === "number" && res.status >= 400)) {
+      throw new Error(`HTTP ${res && res.status}`);
+    }
+
+    // 响应是不可信数据：只读 tag_name 与 assets[].name，其余字段一概不碰
+    const releases = await res.json();
+    if (!Array.isArray(releases)) throw new Error("响应不是 release 列表");
+    const release = releases.find((r) => r && r.draft === false); // prerelease 允许
+    if (!release) throw new Error("没有非 draft 的 release");
+
+    const version = stripV(release.tag_name);
+    if (!validRsName(version)) {
+      throw new Error(`非法 tag_name：${JSON.stringify(release.tag_name)}`);
+    }
+
+    const fresh = {
+      version,
+      assets: normalizeRsAssets(release.assets),
+      checkedAt,
+      source: "github",
+    };
+    await writeRsCache(file, fresh);
+    return fresh;
+  } catch {
+    // 刷新失败不能让 --rs 不可用：国内 api.github.com 常被墙，过期缓存也比没有强
+    if (cached) return cached;
+
+    const fallback = {
+      version: RS_DEFAULT_VERSION,
+      assets: [],
+      checkedAt,
+      source: "fallback",
+    };
+    // 把 fallback 也写进缓存，避免每次 --rs 都白等 2 秒；下次成功刷新会覆盖
+    await writeRsCache(file, fallback);
+    return fallback;
+  }
+}
+
+function rsMissingArtifact(name, version, assets) {
+  const lines = [`reply9842: Rust 金丝雀版 v${version} 没有 ${name}。`];
+  if (Array.isArray(assets) && assets.length > 0) {
+    lines.push(`  可用产物：${assets.join(", ")}（来自 Release 元数据）`);
+  }
+  lines.push("  或改用 Go 版：去掉 --rs");
+  lines.push(`  Release: ${rsReleaseTagUrl(version)}`);
+  return lines.join("\n") + "\n";
+}
+
 // ---- 主流程 ----
 
 /**
@@ -168,7 +354,7 @@ function effectiveMirrors() {
   }
 }
 
-function usage(kind) {
+function usage(kind, channel = "go") {
   const bins = {
     cli: "reply9842 [参数...]",
     gui: "reply9842-gui [参数...]",
@@ -177,11 +363,22 @@ function usage(kind) {
   process.stderr.write([
     `reply9842 ${PKG.version} — RFC 9842 增量压缩隧道`,
     "",
+    `通道: ${channel === "rs"
+      ? `rs（Rust 金丝雀版，https://github.com/${RS_REPO}）`
+      : `go（稳定版，https://github.com/${REPO}）`}`,
+    "",
     "用法:",
     `  ${bins[kind] || "reply9842 <cli|gui|server> [参数...]"}`,
+    "  reply9842 --rs [cli|server] [参数...]    # Rust 金丝雀版",
     "",
     "首次运行会从 GitHub Release 下载对应平台的二进制（8-17MB），",
     "缓存后不再重复下载。中断后再次运行会从断点续传（.part 落盘）。",
+    "",
+    "Rust 金丝雀通道（--rs）:",
+    `  仓库: https://github.com/${RS_REPO}`,
+    `  版本来源: ${RS_VERSION_ENV} > 本地缓存（1 小时）> GitHub Releases 列表 > ${RS_DEFAULT_VERSION}`,
+    `  缓存路径: ${path.join(cacheRoot(), "rs", "<版本>")}`,
+    "  注意: 金丝雀版允许破坏性变更；目前只有 darwin-arm64 产物",
     "",
     "镜像（加速前缀）配置:",
     `  ${MIRROR_ENV}=<前缀>[,<前缀>...]`,
@@ -216,6 +413,40 @@ function resolveKind(argv, argv1 = process.argv[1]) {
 }
 
 /**
+ * 解析完整命令行，决定走 Go 稳定版还是 --rs 金丝雀版。
+ *
+ * --rs 只认第一个位置：底层二进制没有这个 flag，位置不对时盲目转发只会得到
+ * 一句莫名其妙的 Go flag 报错，所以这里直接拦下并给可操作提示。
+ */
+function parseArgs(argv, argv1 = process.argv[1]) {
+  const rsIndex = argv.indexOf("--rs");
+  if (rsIndex === -1) {
+    const { kind, args } = resolveKind(argv, argv1);
+    return { kind, args, channel: "go" };
+  }
+  if (rsIndex !== 0) {
+    return {
+      error: "--rs 必须放在第一个参数（如 reply9842 --rs cli），不会转发给二进制。",
+    };
+  }
+
+  const rest = argv.slice(1);
+  if (rest.includes("--rs")) {
+    return { error: "--rs 必须放在第一个参数，且只能出现一次。" };
+  }
+
+  const { kind, args } = resolveKind(rest, argv1);
+  if (kind === "gui") {
+    return {
+      error:
+        "Rust 金丝雀版的 GUI 是 nsh 的 .app 包，不是单文件可执行，npm 引导器不分发。\n" +
+        "  请改用 CLI 或 server：reply9842 --rs cli / reply9842 --rs server",
+    };
+  }
+  return { kind, args, channel: "rs" };
+}
+
+/**
  * 确认缓存的二进制真的有执行位；没有就补一次 chmod。
  *
  * 下载路径（lib/download.js）是 rename 成功后才 chmod，所以「文件存在但不可执行」
@@ -234,19 +465,36 @@ async function ensureExecutable(file) {
   }
 }
 
-async function ensureBinary(kind, version) {
-  const name = artifactName(kind);
+async function ensureBinary(kind, version, options = {}) {
+  // 第三参兼容两种写法：字符串 channel，或 { channel, assets }（rs 错误提示要用）
+  const channel = typeof options === "string" ? options : options.channel || "go";
+  const assets = options && typeof options === "object" ? options.assets : null;
+
+  const name = artifactName(kind, channel);
   if (!name) {
-    process.stderr.write(
-      `reply9842: 当前平台（${process.platform}/${process.arch}）没有 ${kind} 的预编译产物。\n` +
-        (kind === "gui"
-          ? "GUI 只提供 macOS 与 Windows 版本；Linux 请用 CLI 或从源码构建。\n"
-          : `请到 https://github.com/${REPO}/releases 下载，或用 go install 安装。\n`),
-    );
+    if (channel === "rs") {
+      process.stderr.write(
+        `reply9842: 当前平台（${process.platform}/${process.arch}）没有 Rust 金丝雀版的 ${kind} 产物。\n` +
+          `请到 https://github.com/${RS_REPO}/releases 查看可用平台。\n`,
+      );
+    } else {
+      process.stderr.write(
+        `reply9842: 当前平台（${process.platform}/${process.arch}）没有 ${kind} 的预编译产物。\n` +
+          (kind === "gui"
+            ? "GUI 只提供 macOS 与 Windows 版本；Linux 请用 CLI 或从源码构建。\n"
+            : `请到 https://github.com/${REPO}/releases 下载，或用 go install 安装。\n`),
+      );
+    }
     process.exit(1);
   }
 
-  const dest = binaryPath(kind, version);
+  // 已知 Release 资产列表且其中没有该文件：提前给出可操作信息，不做无谓下载
+  if (channel === "rs" && Array.isArray(assets) && assets.length > 0 && !assets.includes(name)) {
+    process.stderr.write(rsMissingArtifact(name, version, assets));
+    process.exit(1);
+  }
+
+  const dest = binaryPath(kind, version, channel);
   try {
     const st = await fs.promises.stat(dest);
     // 不能只看大小：下载器是「rename 之后才 chmod」，中间被杀、或被
@@ -257,7 +505,7 @@ async function ensureBinary(kind, version) {
     /* 未缓存，继续下载 */
   }
 
-  const url = releaseUrl(version, name);
+  const url = releaseUrl(version, name, channel);
   const prefixes = effectiveMirrors();
   const partialBytes = await fs.promises
     .stat(tempPath(dest))
@@ -265,7 +513,7 @@ async function ensureBinary(kind, version) {
     .catch(() => 0);
 
   process.stderr.write(
-    `reply9842: 首次运行，下载 ${name}（v${version}）` +
+    `reply9842: 首次运行，下载 ${name}（v${version}${channel === "rs" ? "，Rust 金丝雀版" : ""}）` +
       (partialBytes > 0
         ? `，检测到未完成的下载 ${(partialBytes / 1048576).toFixed(1)}MB，将续传\n`
         : "\n"),
@@ -273,7 +521,7 @@ async function ensureBinary(kind, version) {
 
   // SHA256SUMS.txt 是 best-effort：取不到就只靠字节数校验，不阻塞下载
   let expectedSha256 = null;
-  const sums = await fetchChecksums({ url: checksumsUrl(version), prefixes });
+  const sums = await fetchChecksums({ url: checksumsUrl(version, channel), prefixes });
   if (sums) expectedSha256 = sums.get(name) || null;
 
   try {
@@ -287,27 +535,48 @@ async function ensureBinary(kind, version) {
     );
     return dest;
   } catch {
-    process.stderr.write(
-      `\nreply9842: 下载失败。\n` +
-        `  手动下载：${url}\n` +
-        `  放到：${dest}\n` +
-        `  或源码构建：go install github.com/${REPO}/cmd/${kind}@v${version}\n` +
-        `  镜像加速：${MIRROR_ENV}=https://gh-proxy.com/ npx reply9842\n`,
-    );
+    if (channel === "rs") {
+      process.stderr.write("\n" + rsMissingArtifact(name, version, assets));
+    } else {
+      process.stderr.write(
+        `\nreply9842: 下载失败。\n` +
+          `  手动下载：${url}\n` +
+          `  放到：${dest}\n` +
+          `  或源码构建：go install github.com/${REPO}/cmd/${kind}@v${version}\n` +
+          `  镜像加速：${MIRROR_ENV}=https://gh-proxy.com/ npx reply9842\n`,
+      );
+    }
     process.exit(1);
   }
 }
 
 async function main(argv = process.argv.slice(2)) {
-  const { kind, args } = resolveKind(argv);
+  const parsed = parseArgs(argv);
+  if (parsed.error) {
+    process.stderr.write(`reply9842: ${parsed.error}\n`);
+    process.exit(1);
+  }
+  const { kind, args, channel } = parsed;
 
   if (args[0] === "-h" || args[0] === "--help") {
-    usage(kind);
+    usage(kind, channel);
     return;
   }
 
-  // 版本跟随 npm 包版本：包升级即视为「想要新版本二进制」，缓存按版本隔离。
-  const bin = await ensureBinary(kind, PKG.version);
+  // Go 通道版本跟随 binaryVersion（缺省等于 npm 包版本）：包升级即视为「想要
+  // 新版本二进制」，缓存按版本隔离。金丝雀 npm 包用 binaryVersion 锚定到已存在
+  // 的 Go release；rs 通道则按金丝雀仓库自己的版本解析。
+  let version = binaryVersion();
+  let rsInfo = null;
+  if (channel === "rs") {
+    rsInfo = await resolveRsVersion();
+    version = rsInfo.version;
+  }
+
+  const bin = await ensureBinary(kind, version, {
+    channel,
+    assets: rsInfo ? rsInfo.assets : null,
+  });
 
   let child = spawn(bin, args, { stdio: "inherit" });
   let spawnErr = await waitSpawn(child);
@@ -370,15 +639,24 @@ if (invokedAsEntry()) {
 }
 
 module.exports = {
+  RS_DEFAULT_VERSION,
+  RS_RELEASES_API,
+  RS_REPO,
+  RS_VERSION_ENV,
   artifactName,
   binaryPath,
+  binaryVersion,
   cacheRoot,
+  checksumsUrl,
   ensureBinary,
   ensureExecutable,
   goarch,
   goos,
   main,
+  parseArgs,
   releaseUrl,
   resolveKind,
+  resolveRsVersion,
+  rsLatestPath,
   usage,
 };

@@ -431,6 +431,9 @@ jobs:
             const fs = require("fs");
             const p = JSON.parse(fs.readFileSync("package.json", "utf8"));
             p.version = process.env.VERSION.replace(/^v/, "");
+            // 正常 tag 发布时二进制版本恒等于 tag 版本，必须清掉金丝雀期手工写的钉子；
+            // 金丝雀发布不走这个 workflow，所以手工值会保留。
+            delete p.binaryVersion;
             fs.writeFileSync("package.json", JSON.stringify(p, null, 2) + "\n");
             console.log("version ->", p.version);
           '

@@ -1,6 +1,7 @@
 {
   "name": "reply9842",
-  "version": "0.1.0",
+  "version": "0.7.4-next.0",
+  "binaryVersion": "0.7.3",
   "description": "RFC 9842 增量压缩隧道：把 AI Agent 的上行带宽砍掉 99.8%。启动器按需下载对应平台的 cli / gui / server 二进制",
   "keywords": ["rfc9842", "compression", "delta", "llm", "agent", "proxy", "zstd"],
   "homepage": "https://reply9842.jixoai.com",
