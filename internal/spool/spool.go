@@ -1013,6 +1013,33 @@ type Manager struct {
 	tomb map[[32]byte]struct{}
 
 	closed bool
+
+	// idemGen idem 记账代数：idemBytes 每发生一次非零变更就 +1。
+	//
+	// 启动 seed 扫描前后各读一次；扫描期间有任何并发的 promote 记账、
+	// removeLocked 扣账、或已 detach 条目继续写入，代数都会变，扫描值
+	// 与增量计数就不可合并（issue #7）。
+	idemGen atomic.Uint64
+
+	// promoting 在途 tmp→idem 迁移数：rename 前 +1，记账完成/放弃后 -1。
+	//
+	// 光靠 idemGen 不够：promote 先 rename（文件立刻对扫描可见）后记账
+	//（gen 此时才变）。扫描可能读到「已可见、尚未记账」的文件，若只比较
+	// 代数就会 Store 后又被记账加一遍。seed 结束时看到 promoting != 0
+	// 即放弃 Store。
+	promoting atomic.Int64
+
+	// idemRemovals 自 Manager 创建以来从 idem 区摘除的条目数（只增不减）。
+	//
+	// removeLocked 先扣账、后异步 unlink：seed 扫描可能在扣账之后仍看到
+	// 文件。若把该文件计入 n，reap 完成后不会再有扣账事件，就会留下永久
+	// 残留（issue #7 的 4 字节正是此形态）。因此扫描前/期间只要发生过
+	// idem 摘除，就放弃这次 Store（低估只会让淘汰偏晚，不会提前删响应）。
+	idemRemovals atomic.Uint64
+
+	// 测试钩子（生产恒为 nil；由 Options 的未导出字段注入）。
+	seedStageHook     func(phase string)
+	promoteWindowHook func()
 }
 
 // reapItem 一次延迟删除。
@@ -1171,6 +1198,11 @@ type Options struct {
 	// 光索引就吃掉 100MB+——字节预算约束不住条目数。按条数封顶后，
 	// 「很多很小的响应」这种形态也不会把索引撑爆。
 	IdemMaxEntries int
+
+	// seedStageHook / promoteWindowHook 仅测试用，见 startupMaintenance/promote。
+	// 未导出：只有包内测试能设置，生产调用方无法注入。
+	seedStageHook     func(phase string)
+	promoteWindowHook func()
 }
 
 // defaultStaleActive 活跃条目的僵尸阈值。
@@ -1205,10 +1237,12 @@ func New(opt Options) (*Manager, error) {
 		idemMaxEntries: opt.IdemMaxEntries,
 		entries:        make(map[[32]byte]*Entry),
 		tmpLRU:         list.New(), idemLRU: list.New(),
-		reap:            make(chan reapItem, 4096),
-		maintenanceDone: make(chan struct{}),
-		reapDone:        make(chan struct{}),
-		tomb:            make(map[[32]byte]struct{}),
+		reap:              make(chan reapItem, 4096),
+		maintenanceDone:   make(chan struct{}),
+		reapDone:          make(chan struct{}),
+		tomb:              make(map[[32]byte]struct{}),
+		seedStageHook:     opt.seedStageHook,
+		promoteWindowHook: opt.promoteWindowHook,
 	}
 	go m.reapLoop()
 	// 启动阶段不碰幂等区（2026-11-16 重写）。
@@ -1263,14 +1297,18 @@ func (m *Manager) startupMaintenance(startedAt time.Time) {
 	if m.idemMaxEntries > 0 {
 		pruneIdemTo(filepath.Join(m.dir, "idem"), m.idemMaxEntries, startedAt)
 	}
-	if n := m.seedIdemBytesFromDisk(); n > 0 {
-		// 取扫描值与当前计数的大者：扫描期间可能有新响应落盘并已增量计入，
-		// 直接 Store 会丢掉那部分。宁可短暂高估（只会让淘汰略早发生，
-		// 后续 remove 会精确扣回），也不能低估（低估会让预算永远不收敛）。
-		if cur := m.idemBytes.Load(); n > cur {
-			m.idemBytes.Store(n)
-		}
+	// seed 扫描与记账代数的配合见 mergeIdemSeed。
+	// hook 仅测试用：在扫描前后提供确定性交错点。
+	if m.seedStageHook != nil {
+		m.seedStageHook("before")
 	}
+	gen := m.idemGen.Load()
+	removals := m.idemRemovals.Load()
+	n := m.seedIdemBytesFromDisk()
+	if m.seedStageHook != nil {
+		m.seedStageHook("after")
+	}
+	m.mergeIdemSeed(n, gen, removals)
 	// 分片淘汰，不持锁：重启后 idem 区可能有上万条历史条目，一次 evictLocked
 	// 会把 m.mu 按住分钟级（2026-12-03 事故的形态）。
 	m.evictOutsideLock()
@@ -1314,6 +1352,44 @@ func (m *Manager) seedIdemBytesFromDisk() int64 {
 		}
 	}
 	return sum
+}
+
+// mergeIdemSeed 把启动扫描值合并进 idemBytes。genBefore / removalsBefore
+// 必须是扫描开始前的 idemGen / idemRemovals 快照（issue #7）。
+//
+// 为什么不能用 Store(max)：扫描是一个移动快照，与增量记账并发时有两类
+// 重叠——
+//  1. promote 先 rename 后记账：扫描可能读到「文件已可见、字节尚未记账」
+//     的中间态，Store(n) 后 promote 再 Add 一遍 → 双计；
+//  2. removeLocked 先扣账、后异步 unlink：扫描可能看到「已扣账、文件还在」
+//     的条目，Store(n) 后不会再有扣账事件 → 永久残留。
+//
+// 所以只在「扫描期间没有任何 idem 记账变更」时才采纳扫描值：
+//   - gen 变了：promote/remove/续写至少发生了一次，n 与增量计数口径不可比，
+//     放弃 Store，保留增量（对已跟踪条目是精确的）；
+//   - removalsBefore != 0 或扫描期间 removals 变了：有（或曾有）扣账跑在
+//     异步 unlink 前面，扫描值可能包含已不在预算里的文件，放弃；
+//   - promoting != 0：有 promote 停在 rename 与记账之间，gen 还没变但文件
+//     已经可被扫描看到，同样放弃，等它记账完成后由增量覆盖。
+//
+// 代价是启动 seed 在负载并发时可能被放弃：历史上遗留的 idem 字节这次不
+// 计预算，淘汰会偏晚（低估），而不是偏早（高估会提前删掉可复用响应）。
+// 下一次重启会重新 seed；Hydrate/prune 也会继续收敛。
+func (m *Manager) mergeIdemSeed(n int64, genBefore, removalsBefore uint64) {
+	if n <= 0 {
+		return
+	}
+	if removalsBefore != 0 || m.idemRemovals.Load() != removalsBefore {
+		return
+	}
+	if m.idemGen.Load() != genBefore || m.promoting.Load() != 0 {
+		return
+	}
+	// 仍保留 n > cur 的下限：只抬高、不压低。扫描期间没有记账变更时 n 就是
+	// 一致快照；即使个别文件被外部删除，压低计数会丢掉已跟踪条目的字节。
+	if cur := m.idemBytes.Load(); n > cur {
+		m.idemBytes.Store(n)
+	}
 }
 
 // resetTmp 清空活跃区（仅启动时调用）。
@@ -1792,11 +1868,20 @@ func (m *Manager) promote(e *Entry, to State) error {
 	m.writeSidecarOutsideLock(e)
 
 	if !already {
+		// rename 之后文件立刻对启动扫描可见，但记账要等重新拿锁。扫描可能
+		// 读到这个「已可见、未记账」的文件，因此必须在 rename 前标记在途，
+		// 让 mergeIdemSeed 放弃 Store（issue #7）。defer 到函数结束才减，
+		// 只会让 seed 更保守（多放弃一次播种），不影响正确性。
+		m.promoting.Add(1)
+		defer m.promoting.Add(-1)
 		if err := os.Rename(oldPath, newPath); err != nil {
 			return fmt.Errorf("spool: rename: %w", err)
 		}
 		os.Rename(strings.TrimSuffix(oldPath, ".dat")+".meta",
 			strings.TrimSuffix(newPath, ".dat")+".meta")
+		if m.promoteWindowHook != nil {
+			m.promoteWindowHook()
+		}
 
 		// 重新拿锁提交状态迁移。必须在锁内复查条目仍在表里且未被淘汰，
 		// 否则会把一个已 closed 的条目重新标成 idem（幻影条目）。
@@ -2041,6 +2126,11 @@ func (m *Manager) removeLocked(e *Entry) {
 	// 用 written 扣账会扣多或扣少 —— 实测 4 字节 body 的压缩路径残留 4 字节
 	// 记账（TestRemoveIsAsynchronous 偶发失败，2026-12-03）。
 	billable := e.wire
+	if inIdem {
+		// 见 mergeIdemSeed：扣账先于异步 unlink，seed 扫描必须知道
+		// 「曾经/正在有 idem 文件待删」，不能把磁盘上还看得见的它计入。
+		m.idemRemovals.Add(1)
+	}
 	m.accountLocked(inIdem, -billable)
 	e.file = nil
 	e.closed = true
@@ -2105,6 +2195,8 @@ func (m *Manager) accountLocked(inIdem bool, delta int64) {
 	}
 	if inIdem {
 		m.idemBytes.Add(delta)
+		// 记账代数：seed 用它在扫描期间检测并发变更（issue #7）。
+		m.idemGen.Add(1)
 	} else {
 		m.tmpBytes.Add(delta)
 	}
