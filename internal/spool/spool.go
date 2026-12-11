@@ -477,10 +477,22 @@ func (s sinkWriter) Write(p []byte) (int, error) {
 	if ferr != nil {
 		return 0, ferr
 	}
+	// 在途写标记先于 WriteAt：见 Manager.idemWrites（B1）。只对 idem 区
+	// 有意义（tmp 区不参与 seed 合并），但统一标记成本可忽略。
+	mgr := e.mgr
+	inIdem := e.inIdem
+	if mgr != nil && inIdem {
+		mgr.idemWrites.Add(1)
+		defer mgr.idemWrites.Add(-1)
+	}
 	n, err := f.WriteAt(p, e.wire)
 	e.wire += int64(n)
-	if mgr := e.mgr; mgr != nil && n > 0 {
-		mgr.accountLocked(e.inIdem, int64(n))
+	if mgr != nil && n > 0 {
+		// 仅测试用：停在「WriteAt 已生效、记账未提交」的窗口（B1 回归）。
+		if inIdem && mgr.writeWindowHook != nil {
+			mgr.writeWindowHook()
+		}
+		mgr.accountLocked(inIdem, int64(n))
 	}
 	return n, err
 }
@@ -727,13 +739,24 @@ func (e *Entry) writePlainLocked(p []byte) error {
 	if ferr != nil {
 		return ferr
 	}
+	// 在途写标记先于 WriteAt：见 Manager.idemWrites（B1）。
+	mgr := e.mgr
+	inIdem := e.inIdem
+	if mgr != nil && inIdem {
+		mgr.idemWrites.Add(1)
+		defer mgr.idemWrites.Add(-1)
+	}
 	if _, err := f.WriteAt(p, e.wire); err != nil {
 		return err
 	}
 	e.wire += int64(len(p))
 	e.written += int64(len(p))
-	if e.mgr != nil {
-		e.mgr.accountLocked(e.inIdem, int64(len(p)))
+	if mgr != nil {
+		// 仅测试用：停在「WriteAt 已生效、记账未提交」的窗口（B1 回归）。
+		if inIdem && mgr.writeWindowHook != nil {
+			mgr.writeWindowHook()
+		}
+		mgr.accountLocked(inIdem, int64(len(p)))
 	}
 	return nil
 }
@@ -1037,7 +1060,30 @@ type Manager struct {
 	// idem 摘除，就放弃这次 Store（低估只会让淘汰偏晚，不会提前删响应）。
 	idemRemovals atomic.Uint64
 
+	// idemWrites 在途的「已 WriteAt、尚未记账」idem 写入数（issue #7 复核 B1）。
+	//
+	// 写路径（sinkWriter.Write / writePlainLocked）是**先 WriteAt 后
+	// accountLocked**：文件在 WriteAt 返回后立刻变大、对启动扫描可见，但
+	// gen 要等记账才 bump。快照若落在两者之间，只检查 gen 就会 Store 后
+	// 又被记账加一遍。因此 WriteAt 前 +1、记账完成后 -1；merge 要求为 0。
+	idemWrites atomic.Int64
+
+	// seedDone/seedSkipped 启动 seed 的结算结果（受 m.mu 保护）。
+	//
+	// 放弃 seed 后历史 idem 字节没有进入 idemBytes。Hydrate / 冷加载随后把
+	// 这些条目装进内存表时若不补记账，removeLocked 的无条件扣账会把计数扣成
+	// 负数，字节预算（regionBytes(true) > idemBudget）就永远为假（B2）。
+	//
+	// 装表路径的规则（同样在 m.mu 下）：
+	//   - !seedDone 或 seedSkipped：补记 entry.wire，但**不 bump idemGen**
+	//     （扫描期间的插表不能反过来把 seed 逼成放弃；若 seed 随后成功，
+	//     Store(n) 会用包含该文件的一致快照覆盖，不会双计）；
+	//   - seedDone && !seedSkipped：不补记（n 已覆盖磁盘上的历史文件）。
+	seedDone    bool
+	seedSkipped bool
+
 	// 测试钩子（生产恒为 nil；由 Options 的未导出字段注入）。
+	writeWindowHook   func() // 仅测试用：idem 写的 WriteAt→记账窗口
 	seedStageHook     func(phase string)
 	promoteWindowHook func()
 
@@ -1213,10 +1259,12 @@ type Options struct {
 	// 「很多很小的响应」这种形态也不会把索引撑爆。
 	IdemMaxEntries int
 
-	// seedStageHook / promoteWindowHook 仅测试用，见 startupMaintenance/promote。
-	// 未导出：只有包内测试能设置，生产调用方无法注入。
+	// seedStageHook / promoteWindowHook / writeWindowHook 仅测试用，
+	// 见 startupMaintenance/promote/writePlainLocked。未导出：只有包内测试能
+	// 设置，生产调用方无法注入。
 	seedStageHook     func(phase string)
 	promoteWindowHook func()
+	writeWindowHook   func()
 }
 
 // defaultStaleActive 活跃条目的僵尸阈值。
@@ -1257,6 +1305,7 @@ func New(opt Options) (*Manager, error) {
 		tomb:              make(map[[32]byte]struct{}),
 		seedStageHook:     opt.seedStageHook,
 		promoteWindowHook: opt.promoteWindowHook,
+		writeWindowHook:   opt.writeWindowHook,
 	}
 	go m.reapLoop()
 	// 启动阶段不碰幂等区（2026-11-16 重写）。
@@ -1371,32 +1420,43 @@ func (m *Manager) seedIdemBytesFromDisk() int64 {
 // mergeIdemSeed 把启动扫描值合并进 idemBytes。genBefore / removalsBefore
 // 必须是扫描开始前的 idemGen / idemRemovals 快照（issue #7）。
 //
-// 为什么不能用 Store(max)：扫描是一个移动快照，与增量记账并发时有两类
+// 为什么不能用 Store(max)：扫描是一个移动快照，与增量记账并发时有三类
 // 重叠——
 //  1. promote 先 rename 后记账：扫描可能读到「文件已可见、字节尚未记账」
 //     的中间态，Store(n) 后 promote 再 Add 一遍 → 双计；
 //  2. removeLocked 先扣账、后异步 unlink：扫描可能看到「已扣账、文件还在」
-//     的条目，Store(n) 后不会再有扣账事件 → 永久残留。
+//     的条目，Store(n) 后不会再有扣账事件 → 永久残留；
+//  3. 写路径先 WriteAt 后记账（B1）：扫描可能读到「文件已变大、gen 未变」
+//     的中间态，只比 gen 仍会双计。
 //
-// 所以只在「扫描期间没有任何 idem 记账变更」时才采纳扫描值：
+// 所以只在「扫描期间没有任何 idem 记账变更、且没有在途写入/迁移」时才采纳
+// 扫描值：
 //   - gen 变了：promote/remove/续写至少发生了一次，n 与增量计数口径不可比，
 //     放弃 Store，保留增量（对已跟踪条目是精确的）；
 //   - removalsBefore != 0 或扫描期间 removals 变了：有（或曾有）扣账跑在
 //     异步 unlink 前面，扫描值可能包含已不在预算里的文件，放弃；
-//   - promoting != 0：有 promote 停在 rename 与记账之间，gen 还没变但文件
-//     已经可被扫描看到，同样放弃，等它记账完成后由增量覆盖。
+//   - promoting / idemWrites 非 0：有文件处在「已对扫描可见、尚未记账」的
+//     窗口里，放弃，等记账完成后由增量覆盖。
 //
-// 代价是启动 seed 在负载并发时可能被放弃：历史上遗留的 idem 字节这次不
-// 计预算，淘汰会偏晚（低估），而不是偏早（高估会提前删掉可复用响应）。
-// 下一次重启会重新 seed；Hydrate/prune 也会继续收敛。
+// 最终检查 + 读 cur + Store 放进一次 m.mu（m1）：remove/promote/写记账的
+// 最后一次 bump 都在 m.mu 下，锁内复查能封掉「检查通过、Store 之前刚好
+// 发生扣账」的 TOCTOU；持锁段无 IO，不会重现锁堆积。写方向仍靠 idemWrites
+// 覆盖（WriteAt 在锁外发生，锁内复查不到它）。
+//
+// 无论采纳还是放弃，都在 m.mu 内结算 seedDone/seedSkipped：Hydrate/冷加载
+// 的插表检查与这里串行化，不会出现「已决定放弃、插表却没补记账」的窗口
+// （B2）。代价是启动 seed 在负载并发时可能被放弃：历史 idem 字节这次不计
+// 预算，淘汰会偏晚（低估），而不是偏早（高估会提前删掉可复用响应）。
 func (m *Manager) mergeIdemSeed(n int64, genBefore, removalsBefore uint64) {
-	if n <= 0 {
-		return
-	}
-	if removalsBefore != 0 || m.idemRemovals.Load() != removalsBefore {
-		return
-	}
-	if m.idemGen.Load() != genBefore || m.promoting.Load() != 0 {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	ok := n > 0 &&
+		removalsBefore == 0 && m.idemRemovals.Load() == removalsBefore &&
+		m.idemGen.Load() == genBefore &&
+		m.promoting.Load() == 0 && m.idemWrites.Load() == 0
+	if !ok {
+		m.seedDone = true
+		m.seedSkipped = true
 		return
 	}
 	// 仍保留 n > cur 的下限：只抬高、不压低。扫描期间没有记账变更时 n 就是
@@ -1404,6 +1464,8 @@ func (m *Manager) mergeIdemSeed(n int64, genBefore, removalsBefore uint64) {
 	if cur := m.idemBytes.Load(); n > cur {
 		m.idemBytes.Store(n)
 	}
+	m.seedDone = true
+	m.seedSkipped = false
 }
 
 // resetTmp 清空活跃区（仅启动时调用）。
@@ -1552,6 +1614,16 @@ func (m *Manager) Hydrate(ctx context.Context, batch int, pause time.Duration) i
 		}
 		m.entries[e.Key] = e
 		e.elem = m.idemLRU.PushFront(e)
+		// seed 未被成功采纳时，历史 idem 字节没有进 idemBytes（B2）：装表
+		// 时按 entry 的 wire 补记，否则后续 removeLocked 会把计数扣成负数。
+		// 这里**不 bump idemGen**：扫描期间插表不该把本来干净的 seed 逼成
+		// 放弃；若 seed 随后采纳，Store(n) 的扫描值已包含该文件，只会覆盖
+		// 成同一份字节，不会双计。
+		if !m.seedDone || m.seedSkipped {
+			if e.wire > 0 {
+				m.idemBytes.Add(e.wire)
+			}
+		}
 	}
 	m.mu.Unlock()
 	// 补水可能塞入上千条，淘汰必须分片且不持锁（同 startupMaintenance）。
@@ -1570,12 +1642,22 @@ func (m *Manager) hydrateOne(name string) (*Entry, bool) {
 	if rerr != nil || json.Unmarshal(raw, &sc) != nil {
 		// 没有 sidecar 的 .dat 是旧版本遗留（只有 key 前 16 字节），既还原不出
 		// 正确 key 也没有响应头，属于不可用残骸：删除，别永久占预算。
+		//
+		// 删除前记一次 idem 摘除（m2）：启动扫描若并发看到该文件，会把它
+		// 算进 n；不留下信号就会永久高估。只有 .dat 真的存在时才计——
+		// 普通冷查 miss（文件不存在）也会走到这里，那不是「摘除」，不能
+		// 让 seed 误判为有并发变更而放弃播种。
+		if _, serr := os.Stat(path); serr == nil {
+			m.idemRemovals.Add(1)
+		}
 		os.Remove(path)
 		os.Remove(metaPath)
 		return nil, false
 	}
 	rawKey, kerr := hex.DecodeString(sc.Key)
 	if kerr != nil || len(rawKey) != 32 {
+		// 能读到 sidecar 但 key 损坏：.dat 存在，必然要删。
+		m.idemRemovals.Add(1)
 		os.Remove(path)
 		os.Remove(metaPath)
 		return nil, false
@@ -1704,6 +1786,12 @@ func (m *Manager) Acquire(key [32]byte) (*Entry, bool, error) {
 		}
 		m.entries[key] = e
 		e.elem = m.idemLRU.PushFront(e)
+		// seed 未被成功采纳时冷加载也要补记账，理由同 Hydrate（B2）。
+		if !m.seedDone || m.seedSkipped {
+			if e.wire > 0 {
+				m.idemBytes.Add(e.wire)
+			}
+		}
 		m.mu.Unlock()
 		return e, true, nil
 	}
@@ -1900,13 +1988,20 @@ func (m *Manager) promote(e *Entry, to State) error {
 		// 重新拿锁提交状态迁移。必须在锁内复查条目仍在表里且未被淘汰，
 		// 否则会把一个已 closed 的条目重新标成 idem（幻影条目）。
 		m.mu.Lock()
-		if m.closed {
+		if m.closed || !m.entryStillLiveLocked(e) {
+			_, keyReused := m.entries[e.Key]
 			m.mu.Unlock()
+			// 条目已被淘汰/关闭：我们刚 rename 进来的文件不再被它引用，成了
+			// 无主文件（m3）。锁外 best-effort 删掉，避免永久占预算。
+			//
+			// 只在 key 已完全不在表里时删：若同 key 已建了新条目（keyReused），
+			// 新条目可能刚把**同一个** idem 路径写出来，删它会误伤别人的文件。
+			// 那种情况下旧文件由维护扫描/prune 按 mtime 兜底。
+			if !keyReused {
+				os.Remove(newPath)
+				os.Remove(strings.TrimSuffix(newPath, ".dat") + ".meta")
+			}
 			return nil
-		}
-		if cur2, ok := m.entries[e.Key]; !ok || cur2 != e {
-			m.mu.Unlock()
-			return nil // 已被淘汰：磁盘上的 idem 文件由维护扫描兜底
 		}
 		e.mu.Lock()
 		e.path = newPath
@@ -1942,6 +2037,13 @@ func (m *Manager) promote(e *Entry, to State) error {
 	// 绝不能在调用方已持锁时进入（原实现即在 m.mu 内调用，放大了持锁时长）。
 	m.evictOutsideLock()
 	return nil
+}
+
+// entryStillLiveLocked 条目仍在内存表里且就是它本身（调用方持有 m.mu）。
+// promote 的二次提交用它判断自己的迁移是否还有效。
+func (m *Manager) entryStillLiveLocked(e *Entry) bool {
+	cur, ok := m.entries[e.Key]
+	return ok && cur == e
 }
 
 // evictOutsideLock 在不持有 m.mu 的前提下跑一轮淘汰，并按小批量分片，
