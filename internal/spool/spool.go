@@ -1092,6 +1092,12 @@ type Manager struct {
 	// 仅测试读取：用来断言「Close 之后 maintenance 真的走到了丢弃分支」，
 	// 而不是靠轮次碰运气（复核 M1）。生产不读它，但保留计数成本可忽略。
 	reapDropped atomic.Uint64
+
+	// reapCursorOnDrop 丢弃分支里实际启动游标回收（reapCursor）的次数。
+	//
+	// 仅测试读取：压缩条目的 it.cur / it.e 两条路径在关闭丢弃时都必须走
+	// reapCursor，否则解码器 goroutine 全靠进程退出回收（复核 M3）。
+	reapCursorOnDrop atomic.Uint64
 }
 
 // reapItem 一次延迟删除。
@@ -1125,8 +1131,10 @@ type reapItem struct {
 //
 // 旧实现在锁外 close(m.reap)，而 startupMaintenance 的淘汰（按分片拿锁、
 // 不整体持有 m.mu）恰好在 close 之后走到这里 → panic: send on closed channel。
-// 丢弃是安全的：条目已从索引/预算中移除，tomb 也已在 removeLocked 里留下，
-// 文件留给下次启动清理（tmp 快照 / prune）兜底。
+// 丢弃是安全的：条目已从索引/预算中移除，tomb 也已在 removeLocked 里留下。
+// 文件不会被定向删除——tmp/ 的由下次启动的孤儿快照清理；idem/ 的会作为普通
+// 成品缓存留在原地（下次启动计入预算、可被同 key 复用），只有条数超过
+// IdemMaxEntries 时才会按 mtime 剪掉最旧的一批（pruneIdemTo）。
 //
 // 丢弃时仍要对齐队列满分支的资源回收：游标交给 reapCursor（带 5s 兜底），
 // 否则解码器 goroutine 只能等进程退出；fd 不在这里 close，依赖进程退出/
@@ -1138,6 +1146,7 @@ func (m *Manager) enqueueReap(it reapItem) {
 	if m.closed {
 		m.reapDropped.Add(1)
 		if it.cur != nil || it.e != nil {
+			m.reapCursorOnDrop.Add(1)
 			go reapCursor(it)
 		}
 		return
@@ -2394,11 +2403,15 @@ func (m *Manager) Close() error {
 	close(m.reap)
 	m.mu.Unlock()
 	// 等 reap 队列真正排空：channel 关闭后 `for it := range m.reap` 会把
-	// 已入队的条目全部处理完才退出。语义边界要说清——Close 保证的是
-	// 「Close 之前已入队的删除会等完」；Close 之后才进入淘汰的条目按 #6
-	// 的规则在 enqueueReap 里丢弃，文件留给下次启动清理（tmp 快照 / prune），
-	// 所以 Close 返回不代表目录必然为空。不逐条 close fd 的取舍仍然成立
-	//（上面那段注释讲的卡顿风险没变）。
+	// 已入队的条目全部处理完才退出。语义边界要说清——Close 保证的只是
+	// 「Close 之前已入队的 unlink / fd close 会等完」；游标回收是异步的
+	//（reapCursor 起独立 goroutine、5s 兜底），不在 waitReap 内等待。
+	// Close 之后才进入淘汰的条目按 #6 的规则在 enqueueReap 里丢弃。丢弃的
+	// 文件不会被定向删除：tmp/ 由下次启动的孤儿快照清理；idem/ 会作为普通
+	// 成品缓存留下（下次启动计入预算、可被同 key 复用），只有条数超过
+	// IdemMaxEntries 时才按 mtime 剪掉最旧的一批。所以 Close 返回不代表
+	// 目录必然为空。不逐条 close fd 的取舍仍然成立（上面那段注释讲的卡顿
+	// 风险没变）。
 	m.waitReap()
 	return nil
 }
