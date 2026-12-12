@@ -41,6 +41,12 @@ const KINDS = ["cli", "gui", "server"];
 // 返回 404，npm 用户没有凭据，公开包不能从它下载。
 const RS_RELEASE_REPO = "jixoai/reply9842";
 const RS_TAG_PREFIX = "rs-v";
+// Rust GUI 是 nsh 的 .app bundle，以 zip 分发；只有 Apple Silicon macOS 版本。
+// zip 内顶层目录名固定，解压后按这个名字找 bundle。
+const RS_GUI_ASSET = "gui-darwin-arm64.zip";
+const RS_GUI_BUNDLE = "reply9842.app";
+// 只打印解析到的 app 路径、不真的 open：手工烟测与 CI 用
+const GUI_DRY_RUN_ENV = "REPLY9842_GUI_DRY_RUN";
 // per_page=100：默认一页 30 条，rs-v* 混在大量 Go release 里时可能翻不到；
 // 版本发现失败会静默退回默认版本，所以宁可一次拿全。
 const RS_RELEASES_API = `https://api.github.com/repos/${RS_RELEASE_REPO}/releases?per_page=100`;
@@ -58,8 +64,8 @@ const RS_NAME_RE = /^[0-9A-Za-z][0-9A-Za-z.+_-]*$/;
 
 // ---- 平台解析 ----
 
-function goos() {
-  switch (process.platform) {
+function goos(platform = process.platform) {
+  switch (platform) {
     case "darwin":
       return "darwin";
     case "linux":
@@ -71,8 +77,8 @@ function goos() {
   }
 }
 
-function goarch() {
-  switch (process.arch) {
+function goarch(arch = process.arch) {
+  switch (arch) {
     case "x64":
       return "amd64";
     case "arm64":
@@ -82,12 +88,19 @@ function goarch() {
   }
 }
 
-/** 产物名，与 release.yml 的命名严格一致 */
-function artifactName(kind, channel = "go") {
-  // Rust GUI 是 nsh 的 .app 包，不是单文件可执行，rs 通道任何平台都没有 GUI 产物
-  if (channel === "rs" && kind === "gui") return null;
-  const o = goos();
-  const a = goarch();
+/**
+ * 产物名，与 release.yml 的命名严格一致。
+ *
+ * platform/arch 可注入：默认 kind 选择与「非 darwin 平台报错」的测试需要
+ * 在不启动子进程的情况下模拟其它平台。
+ */
+function artifactName(kind, channel = "go", platform = process.platform, arch = process.arch) {
+  const o = goos(platform);
+  const a = goarch(arch);
+  // Rust GUI 是 .app bundle 的 zip，只有 darwin-arm64 有；其它平台显式返回 null
+  if (channel === "rs" && kind === "gui") {
+    return o === "darwin" && a === "arm64" ? RS_GUI_ASSET : null;
+  }
   if (!o || !a) return null;
   // GUI 只有 darwin / windows（mygo native UI 无 Linux 后端）
   if (kind === "gui" && o === "linux") return null;
@@ -108,14 +121,37 @@ function cacheRoot() {
   return path.join(base, "reply9842");
 }
 
-function binaryPath(kind, version, channel = "go") {
+/**
+ * Rust GUI 的缓存布局：
+ *   <cacheRoot>/rs/<version>/gui/reply9842.app   解压后的 bundle（目录）
+ *   <cacheRoot>/rs/<version>/gui-darwin-arm64.zip 原始 zip（失败可复用/排查）
+ */
+function rsGuiDir(version, root = cacheRoot()) {
+  return path.join(root, "rs", version, "gui");
+}
+
+function rsGuiAppPath(version, root = cacheRoot()) {
+  return path.join(rsGuiDir(version, root), RS_GUI_BUNDLE);
+}
+
+function rsGuiZipPath(version, root = cacheRoot()) {
+  return path.join(root, "rs", version, RS_GUI_ASSET);
+}
+
+function binaryPath(kind, version, channel = "go", options = {}) {
+  const root = options.cacheRoot || cacheRoot();
+  // rs GUI 的「产物」是解压后的 .app 目录，不是单文件
+  if (channel === "rs" && kind === "gui") {
+    if (!artifactName("gui", "rs", options.platform, options.arch)) return null;
+    return rsGuiAppPath(version, root);
+  }
   const name = artifactName(kind, channel);
   if (!name) return null;
   // go：<cacheRoot>/<version>/<name>；rs：<cacheRoot>/rs/<version>/<name>。
   // 必须隔离：两个仓库的资产文件名完全相同，共用路径会静默执行错的二进制。
   const base = channel === "rs"
-    ? path.join(cacheRoot(), "rs", version)
-    : path.join(cacheRoot(), version);
+    ? path.join(root, "rs", version)
+    : path.join(root, version);
   return path.join(base, name);
 }
 
@@ -189,7 +225,7 @@ function makeProgress(name) {
 }
 
 /** 依次尝试镜像下载，返回实际使用的镜像前缀 */
-async function downloadWithMirrors(url, dest, { prefixes, expectedSha256 } = {}) {
+async function downloadWithMirrors(url, dest, { prefixes, expectedSha256, fetchImpl } = {}) {
   const list = prefixes || resolveMirrors();
   const prog = makeProgress(path.basename(dest));
   try {
@@ -198,6 +234,7 @@ async function downloadWithMirrors(url, dest, { prefixes, expectedSha256 } = {})
       dest,
       prefixes: list,
       expectedSha256,
+      fetchImpl,
       onProgress: prog.onProgress,
       log: (line) => process.stderr.write(line + "\n"),
     });
@@ -412,6 +449,217 @@ function rsDownloadFailed({ name, version, url, dest, cause }) {
   return lines.join("\n") + "\n";
 }
 
+// ---- Rust GUI（.app zip） ----
+
+/** 已排版好的多行错误：main 直接打印，不再套 `reply9842: ` 前缀。 */
+function cliError(message) {
+  return Object.assign(new Error(message), { formatted: message });
+}
+
+/** 非 darwin-arm64 的明确报错；措辞固定，便于用户搜索与测试断言。 */
+function rsGuiUnsupportedMessage(platform, arch) {
+  return [
+    `Rust GUI 目前只有 macOS 版本（darwin-arm64 / Apple Silicon），当前平台 ${platform}/${arch}。`,
+    "  请改用 CLI 或 server：reply9842 cli / reply9842 server",
+  ].join("\n");
+}
+
+/**
+ * 跑一个子命令并等它结束（解压用）。
+ * ditto/unzip 的输出不转发到终端，失败时只取最后一行 stderr 拼进错误。
+ */
+function runCommand(cmd, args) {
+  return new Promise((resolve, reject) => {
+    let child;
+    try {
+      child = spawn(cmd, args, { stdio: ["ignore", "ignore", "pipe"] });
+    } catch (e) {
+      reject(e);
+      return;
+    }
+    let stderr = "";
+    if (child.stderr) child.stderr.on("data", (chunk) => { stderr += String(chunk); });
+    child.once("error", reject);
+    child.once("close", (code, signal) => {
+      if (code === 0) {
+        resolve();
+        return;
+      }
+      const detail = stderr.trim().split("\n").filter(Boolean).pop();
+      reject(new Error(
+        `${cmd} 退出码 ${code == null ? signal : code}${detail ? `：${detail}` : ""}`,
+      ));
+    });
+  });
+}
+
+/**
+ * 解压 .app zip 到 dir。
+ *
+ * macOS 优先 `ditto -x -k`：保留 bundle 结构、符号链接与权限（codesign 依赖这些）。
+ * ditto 失败（旧系统/损坏的中途状态）回退 `unzip -o`，清空目标后重来，避免半套
+ * bundle 与 unzip 结果混在一起。
+ */
+async function extractZip(zipPath, dest, options = {}) {
+  const platform = options.platform || process.platform;
+  const run = options.run || runCommand;
+
+  if (platform === "darwin") {
+    try {
+      await run("ditto", ["-x", "-k", zipPath, dest]);
+      return;
+    } catch (e) {
+      process.stderr.write(`  ditto 解压失败（${e.message}），改用 unzip 重试\n`);
+      await fs.promises.rm(dest, { recursive: true, force: true });
+      await fs.promises.mkdir(dest, { recursive: true });
+    }
+  }
+  // 非 darwin 理论上到不了这里（ensureRsGui 已提前拒绝），保留 unzip 作为
+  // 显式注入平台时的兜底路径。
+  await run("unzip", ["-o", zipPath, "-d", dest]);
+}
+
+/**
+ * 确保 Rust GUI 的 .app 已缓存：下载 zip → 解压到临时目录 → 原子 rename 成
+ * `<cacheRoot>/rs/<version>/gui/reply9842.app`。返回 app 路径。
+ *
+ * 已存在且是目录直接复用（零网络、零解压）。fetchImpl / platform / arch /
+ * cacheRoot / prefixes 可注入，测试零网络。
+ */
+async function ensureRsGui(version, options = {}) {
+  const platform = options.platform || process.platform;
+  const arch = options.arch || process.arch;
+  const root = options.cacheRoot || cacheRoot();
+  const name = artifactName("gui", "rs", platform, arch);
+  if (!name) throw cliError(rsGuiUnsupportedMessage(platform, arch));
+
+  const appPath = rsGuiAppPath(version, root);
+  const existing = await fs.promises.stat(appPath).catch((e) => {
+    if (e.code === "ENOENT") return null;
+    throw e;
+  });
+  if (existing) {
+    if (existing.isDirectory()) return appPath;
+    // 同名路径不是目录（上次解压残留的坏文件）：清掉重来
+    await fs.promises.rm(appPath, { recursive: true, force: true });
+  }
+
+  // 已知 Release 资产列表且不含 zip：提前报缺产物，不做无谓下载
+  const assets = options.assets;
+  if (Array.isArray(assets) && assets.length > 0 && !assets.includes(name)) {
+    throw cliError(rsMissingArtifact(name, version, assets));
+  }
+
+  const zipPath = rsGuiZipPath(version, root);
+  const url = releaseUrl(version, name, "rs");
+  const prefixes = options.prefixes || effectiveMirrors();
+  const fetchImpl = options.fetchImpl;
+  const versionDir = path.dirname(zipPath);
+  await fs.promises.mkdir(versionDir, { recursive: true });
+
+  process.stderr.write(
+    `reply9842: 首次运行，下载 ${name}（v${version}，Rust 金丝雀版 GUI）\n`,
+  );
+
+  // SHA256SUMS.txt 与单文件通道同源：best-effort，取不到就只靠字节数校验
+  let expectedSha256 = null;
+  const sums = await fetchChecksums({
+    url: checksumsUrl(version, "rs"),
+    prefixes,
+    fetchImpl,
+  });
+  if (sums) expectedSha256 = sums.get(name) || null;
+
+  try {
+    const { bytes, prefix } = await downloadWithMirrors(url, zipPath, {
+      prefixes,
+      expectedSha256,
+      fetchImpl,
+    });
+    process.stderr.write(
+      `  已缓存到 ${zipPath}（${(bytes / 1048576).toFixed(1)}MB，来源 ${mirrorLabel(prefix)}` +
+        `${expectedSha256 ? "，SHA256 已校验" : ""}）\n`,
+    );
+  } catch (e) {
+    throw cliError(
+      rsDownloadFailed({ name, version, url, dest: zipPath, cause: e }) +
+        "  下载完成后重新运行 reply9842 --rs，即可自动解压并打开。\n",
+    );
+  }
+
+  // 解压到同卷临时目录再 rename：用户永远看不到半套 .app
+  const tmpDir = await fs.promises.mkdtemp(path.join(versionDir, ".gui-extract-"));
+  try {
+    try {
+      await extractZip(zipPath, tmpDir, { platform });
+    } catch (e) {
+      throw cliError(
+        `解压 ${name} 失败：${e.message}\n` +
+          `  可删除缓存后重试：${zipPath}\n`,
+      );
+    }
+
+    const extracted = path.join(tmpDir, RS_GUI_BUNDLE);
+    const st = await fs.promises.stat(extracted).catch(() => null);
+    if (!st || !st.isDirectory()) {
+      throw cliError(
+        `解压 ${name} 后没有找到 ${RS_GUI_BUNDLE} 目录（${zipPath}）。\n` +
+          "  zip 可能不完整；删除后重新运行即可重新下载。\n",
+      );
+    }
+
+    await fs.promises.mkdir(path.dirname(appPath), { recursive: true });
+    try {
+      await fs.promises.rename(extracted, appPath);
+    } catch (e) {
+      // 并发启动时另一个进程可能已经解压完成：目录存在即视为成功
+      const raced = await fs.promises.stat(appPath).catch(() => null);
+      if (!raced || !raced.isDirectory()) throw e;
+    }
+  } finally {
+    await fs.promises.rm(tmpDir, { recursive: true, force: true });
+  }
+
+  process.stderr.write(`  已解压到 ${appPath}\n`);
+  return appPath;
+}
+
+function envFlag(name) {
+  const value = process.env[name];
+  return value != null && /^(?:1|true|yes|on)$/i.test(String(value).trim());
+}
+
+/**
+ * 用 `open` 打开 .app。spawn 成功即返回：open 会立刻退出，应用独立运行，
+ * 不需要等它退出，也不需要转发信号。
+ */
+async function launchRsGui(appPath, options = {}) {
+  const log = options.log || ((line) => process.stderr.write(line));
+  const dryRun = options.dryRun !== undefined
+    ? Boolean(options.dryRun)
+    : envFlag(GUI_DRY_RUN_ENV);
+  if (dryRun) {
+    log(`reply9842: [dry-run] 将打开 ${appPath}\n`);
+    return;
+  }
+
+  const spawnImpl = options.spawnImpl || spawn;
+  let child;
+  try {
+    child = spawnImpl("open", [appPath], { stdio: "ignore" });
+  } catch (e) {
+    throw new Error(
+      `无法打开 GUI：${errorReason(e)}\n  手动打开：open ${JSON.stringify(appPath)}`,
+    );
+  }
+  const err = await waitSpawn(child);
+  if (err) {
+    throw new Error(
+      `无法打开 GUI：${err.message}\n  手动打开：open ${JSON.stringify(appPath)}`,
+    );
+  }
+}
+
 // ---- 主流程 ----
 
 /**
@@ -432,9 +680,9 @@ function effectiveMirrors() {
 
 function usage(kind, channel = "go") {
   const bins = {
-    cli: "reply9842 [参数...]",
-    gui: "reply9842-gui [参数...]",
-    server: "reply9842-server [参数...]",
+    cli: "reply9842 cli [参数...]",
+    gui: "reply9842 [参数...]",
+    server: "reply9842 server [参数...]",
   };
   const lines = [
     `reply9842 ${PKG.version} — RFC 9842 增量压缩隧道`,
@@ -449,17 +697,25 @@ function usage(kind, channel = "go") {
       : `go（稳定版，https://github.com/${REPO}）`}`,
     "",
     "用法:",
-    `  ${bins[kind] || "reply9842 <cli|gui|server> [参数...]"}`,
+    `  ${bins[kind] || "reply9842 [参数...]"}`,
+    "  reply9842                    # 打开 GUI（GUI 内含 daemon；darwin/win32 可用）",
+    "  reply9842 cli [flags]        # 无界面隧道",
+    "  reply9842 server [flags]     # 服务端",
     "  reply9842 --rs [cli|server] [参数...]    # Rust 金丝雀版",
+    "  reply9842 --rs               # darwin-arm64：打开 GUI；其它平台：CLI",
+    "  reply9842 --rs gui           # 下载并打开 macOS .app（darwin-arm64）",
     "",
     "首次运行会从 GitHub Release 下载对应平台的二进制（8-17MB），",
-    "缓存后不再重复下载。中断后再次运行会从断点续传（.part 落盘）。",
+    "GUI 是 .app bundle（zip，下载后解压到缓存）；缓存命中后不再重复下载。",
+    "中断后再次运行会从断点续传（.part 落盘）。",
     "",
     "Rust 金丝雀通道（--rs）:",
     `  仓库: https://github.com/${RS_RELEASE_REPO}（tag 前缀 ${RS_TAG_PREFIX}）`,
     `  版本来源: ${RS_VERSION_ENV} > 本地缓存（1 小时）> GitHub Releases 列表 > ${RS_DEFAULT_VERSION}`,
     `  缓存路径: ${path.join(cacheRoot(), "rs", "<版本>")}`,
     "  注意: 金丝雀版允许破坏性变更；目前只有 darwin-arm64 产物",
+    "  GUI: rs GUI 是 reply9842.app（zip 分发），下载并解压后用 open 启动；",
+    "       仅 darwin-arm64 可用，且不接受额外参数。",
     "",
     "镜像（加速前缀）配置:",
     `  ${MIRROR_ENV}=<前缀>[,<前缀>...]`,
@@ -483,15 +739,27 @@ function usage(kind, channel = "go") {
   process.stderr.write(lines.join("\n"));
 }
 
-/** 根据调用名或首参数决定 kind */
-function resolveKind(argv, argv1 = process.argv[1]) {
+/**
+ * 默认形态：有 GUI 产物就启动 GUI（GUI 内含 daemon），否则回退 CLI。
+ * platform/arch 可注入，测试用它跑 darwin/linux 矩阵而不启动子进程。
+ */
+function defaultKind(channel = "go", platform = process.platform, arch = process.arch) {
+  return artifactName("gui", channel, platform, arch) ? "gui" : "cli";
+}
+
+/** 根据调用名或首参数决定 kind；无显式 kind 时按通道+平台选择默认形态 */
+function resolveKind(argv, argv1 = process.argv[1], options = {}) {
   const invoked = path.basename(argv1 || "");
   if (invoked === "reply9842-gui") return { kind: "gui", args: argv };
   if (invoked === "reply9842-server") return { kind: "server", args: argv };
   if (argv.length > 0 && KINDS.includes(argv[0])) {
     return { kind: argv[0], args: argv.slice(1) };
   }
-  return { kind: "cli", args: argv };
+  const channel = options.channel || "go";
+  return {
+    kind: defaultKind(channel, options.platform, options.arch),
+    args: argv,
+  };
 }
 
 /**
@@ -499,8 +767,10 @@ function resolveKind(argv, argv1 = process.argv[1]) {
  *
  * --rs 只认第一个位置：底层二进制没有这个 flag，位置不对时盲目转发只会得到
  * 一句莫名其妙的 Go flag 报错，所以这里直接拦下并给可操作提示。
+ *
+ * options.platform / options.arch 仅用于测试注入；默认取当前进程平台。
  */
-function parseArgs(argv, argv1 = process.argv[1]) {
+function parseArgs(argv, argv1 = process.argv[1], options = {}) {
   // --rs=xxx 不是受支持的写法：底层二进制没有 --rs，静默当普通参数转发只会
   // 得到一句莫名其妙的 Go flag 报错。
   const rsEq = argv.find((a) => typeof a === "string" && a.startsWith("--rs="));
@@ -512,7 +782,11 @@ function parseArgs(argv, argv1 = process.argv[1]) {
 
   const rsIndex = argv.indexOf("--rs");
   if (rsIndex === -1) {
-    const { kind, args } = resolveKind(argv, argv1);
+    const { kind, args } = resolveKind(argv, argv1, {
+      channel: "go",
+      platform: options.platform,
+      arch: options.arch,
+    });
     return { kind, args, channel: "go" };
   }
   if (rsIndex !== 0) {
@@ -526,13 +800,22 @@ function parseArgs(argv, argv1 = process.argv[1]) {
     return { error: "--rs 必须放在第一个参数，且只能出现一次。" };
   }
 
-  const { kind, args } = resolveKind(rest, argv1);
+  const { kind, args } = resolveKind(rest, argv1, {
+    channel: "rs",
+    platform: options.platform,
+    arch: options.arch,
+  });
   if (kind === "gui") {
-    return {
-      error:
-        "Rust 金丝雀版的 GUI 是 nsh 的 .app 包，不是单文件可执行，npm 引导器不分发。\n" +
-        "  请改用 CLI 或 server：reply9842 --rs cli / reply9842 --rs server",
-    };
+    // Rust GUI 目前没有 CLI 参数；open 的 --args 也用不上，直接拦下。
+    // -h/--help 例外：主流程需要在下载前打印通道说明。
+    const help = args.length === 1 && (args[0] === "-h" || args[0] === "--help");
+    if (args.length > 0 && !help) {
+      return {
+        error:
+          `rs GUI 不接受参数（收到：${args.join(" ")}）。\n` +
+          "  用法：reply9842 --rs gui",
+      };
+    }
   }
   return { kind, args, channel: "rs" };
 }
@@ -666,6 +949,23 @@ async function main(argv = process.argv.slice(2)) {
     if (rsInfo.warning) process.stderr.write(rsInfo.warning + "\n");
   }
 
+  // Rust GUI 不是单文件：下载 .app zip、解压，再用 open 启动。
+  // GUI 内部会启动 r9842-client kernel，所以这里只起一个进程。
+  if (channel === "rs" && kind === "gui") {
+    try {
+      const appPath = await ensureRsGui(version, {
+        assets: rsInfo ? rsInfo.assets : null,
+      });
+      await launchRsGui(appPath);
+    } catch (e) {
+      process.stderr.write(
+        (e && e.formatted) || `reply9842: ${errorReason(e)}\n`,
+      );
+      process.exit(1);
+    }
+    return;
+  }
+
   const bin = await ensureBinary(kind, version, {
     channel,
     assets: rsInfo ? rsInfo.assets : null,
@@ -732,7 +1032,10 @@ if (invokedAsEntry()) {
 }
 
 module.exports = {
+  GUI_DRY_RUN_ENV,
   RS_DEFAULT_VERSION,
+  RS_GUI_ASSET,
+  RS_GUI_BUNDLE,
   RS_RELEASE_REPO,
   RS_RELEASES_API,
   RS_TAG_PREFIX,
@@ -742,17 +1045,26 @@ module.exports = {
   binaryVersion,
   cacheRoot,
   checksumsUrl,
+  defaultKind,
   ensureBinary,
   ensureExecutable,
+  ensureRsGui,
+  extractZip,
   goarch,
   goos,
+  launchRsGui,
   main,
   parseArgs,
   releaseUrl,
   resolveKind,
   resolveRsVersion,
   rsDownloadFailed,
+  rsGuiAppPath,
+  rsGuiDir,
+  rsGuiUnsupportedMessage,
+  rsGuiZipPath,
   rsLatestPath,
   rsMissingArtifact,
+  runCommand,
   usage,
 };

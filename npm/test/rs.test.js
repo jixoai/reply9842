@@ -4,12 +4,17 @@
 
 const test = require("node:test");
 const assert = require("node:assert");
+const crypto = require("node:crypto");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
+const { EventEmitter } = require("node:events");
+const { spawnSync } = require("node:child_process");
 
 const {
+  GUI_DRY_RUN_ENV,
   RS_DEFAULT_VERSION,
+  RS_GUI_ASSET,
   RS_RELEASE_REPO,
   RS_RELEASES_API,
   RS_TAG_PREFIX,
@@ -19,10 +24,16 @@ const {
   binaryVersion,
   cacheRoot,
   checksumsUrl,
+  defaultKind,
+  ensureRsGui,
+  extractZip,
+  launchRsGui,
   parseArgs,
   releaseUrl,
   resolveRsVersion,
   rsDownloadFailed,
+  rsGuiAppPath,
+  rsGuiZipPath,
   rsLatestPath,
   rsMissingArtifact,
 } = require("../lib/run");
@@ -37,6 +48,47 @@ function mkTmpDir() {
 
 function rmDir(dir) {
   fs.rmSync(dir, { recursive: true, force: true });
+}
+
+const DARWIN_ARM64 = { platform: "darwin", arch: "arm64" };
+
+/** 用 ditto 造一个与真实资产结构一致的小 zip：顶层 reply9842.app/。 */
+function makeGuiZip(dir) {
+  const staging = path.join(dir, "staging");
+  const contents = path.join(staging, "reply9842.app", "Contents");
+  fs.mkdirSync(contents, { recursive: true });
+  fs.writeFileSync(path.join(contents, "Info.plist"), "<plist>reply9842</plist>\n");
+  const zipPath = path.join(dir, RS_GUI_ASSET);
+  const r = spawnSync("ditto", ["-c", "-k", "--keepParent", "reply9842.app", zipPath], {
+    cwd: staging,
+    encoding: "utf8",
+  });
+  assert.strictEqual(r.status, 0, `构造测试 zip 失败：${r.stderr || r.error}`);
+  return zipPath;
+}
+
+/** 最小 Response 替身：下载器只用 status / headers.get / body / text。 */
+function httpResponse({ status = 200, headers = {}, body = null, text } = {}) {
+  const lower = new Map(
+    Object.entries(headers).map(([k, v]) => [k.toLowerCase(), String(v)]),
+  );
+  return {
+    ok: status >= 200 && status < 300,
+    status,
+    headers: { get: (name) => lower.get(String(name).toLowerCase()) ?? null },
+    body: body == null ? null : (async function* () { yield body; })(),
+    text: async () => text,
+  };
+}
+
+/** 记录 spawn 调用的假实现；spawn 成功用 nextTick 模拟。 */
+function recordingSpawn(spawned) {
+  return (cmd, args, options) => {
+    spawned.push({ cmd, args, options });
+    const child = new EventEmitter();
+    process.nextTick(() => child.emit("spawn"));
+    return child;
+  };
 }
 
 function writeCache(root, data) {
@@ -78,8 +130,8 @@ test("--rs 在第一位：剥离后 kind/args 不变", () => {
     args: ["-listen", "x"],
     channel: "rs",
   });
-  // 没有显式 kind 时仍按 cli，转发参数保持原样
-  assert.deepStrictEqual(parseArgs(["--rs", "--cert", "c.pem"]), {
+  // 显式 cli 后，后面的 flag 原样转发
+  assert.deepStrictEqual(parseArgs(["--rs", "cli", "--cert", "c.pem"]), {
     kind: "cli",
     args: ["--cert", "c.pem"],
     channel: "rs",
@@ -118,13 +170,90 @@ test("--rs=cli 这种 = 形式 → 明确报错，不转发给二进制", () => 
   }
 });
 
-test("--rs gui / reply9842-gui --rs → 报错并建议 CLI/server", () => {
-  const a = parseArgs(["--rs", "gui"]);
-  assert.match(a.error, /\.app/);
-  assert.match(a.error, /CLI 或 server/);
+test("--rs gui / reply9842-gui --rs → 走 rs GUI 通道", () => {
+  assert.deepStrictEqual(parseArgs(["--rs", "gui"]), {
+    kind: "gui",
+    args: [],
+    channel: "rs",
+  });
+  assert.deepStrictEqual(parseArgs(["--rs"], "reply9842-gui"), {
+    kind: "gui",
+    args: [],
+    channel: "rs",
+  });
+  // -h 例外：需要在下载前打印 rs 通道说明
+  assert.deepStrictEqual(parseArgs(["--rs", "gui", "-h"]), {
+    kind: "gui",
+    args: ["-h"],
+    channel: "rs",
+  });
+});
 
-  const b = parseArgs(["--rs"], "reply9842-gui");
-  assert.match(b.error, /\.app/);
+test("--rs gui 的多余参数 → 报错（Rust GUI 没有 CLI 参数）", () => {
+  for (const argv of [["--rs", "gui", "--foo"], ["--rs", "gui", "-server", "x"], ["--rs", "--cert", "c.pem"]]) {
+    const r = parseArgs(argv);
+    assert.match(r.error, /rs GUI 不接受参数/);
+    assert.match(r.error, /reply9842 --rs gui/);
+    assert.strictEqual(r.channel, undefined);
+  }
+});
+
+// ---- 默认 kind 选择矩阵 ----
+
+test("默认 kind：go/darwin→gui，go/linux→cli，rs/darwin→gui，rs/linux→cli", () => {
+  assert.strictEqual(defaultKind("go", "darwin", "arm64"), "gui");
+  assert.strictEqual(defaultKind("go", "darwin", "x64"), "gui");
+  assert.strictEqual(defaultKind("go", "win32", "x64"), "gui");
+  assert.strictEqual(defaultKind("go", "linux", "x64"), "cli");
+  assert.strictEqual(defaultKind("rs", "darwin", "arm64"), "gui");
+  assert.strictEqual(defaultKind("rs", "darwin", "x64"), "cli");
+  assert.strictEqual(defaultKind("rs", "linux", "x64"), "cli");
+
+  const opts = (platform, arch) => ({ platform, arch });
+  assert.deepStrictEqual(parseArgs([], "reply9842", opts("darwin", "arm64")), {
+    kind: "gui",
+    args: [],
+    channel: "go",
+  });
+  assert.deepStrictEqual(parseArgs([], "reply9842", opts("linux", "x64")), {
+    kind: "cli",
+    args: [],
+    channel: "go",
+  });
+  assert.deepStrictEqual(parseArgs(["--rs"], "reply9842", opts("darwin", "arm64")), {
+    kind: "gui",
+    args: [],
+    channel: "rs",
+  });
+  assert.deepStrictEqual(parseArgs(["--rs"], "reply9842", opts("linux", "x64")), {
+    kind: "cli",
+    args: [],
+    channel: "rs",
+  });
+});
+
+test("显式 cli/server/gui 覆盖默认 kind", () => {
+  const darwin = { platform: "darwin", arch: "arm64" };
+  assert.deepStrictEqual(parseArgs(["cli", "-server", "x"], "reply9842", darwin), {
+    kind: "cli",
+    args: ["-server", "x"],
+    channel: "go",
+  });
+  assert.deepStrictEqual(parseArgs(["server"], "reply9842", darwin), {
+    kind: "server",
+    args: [],
+    channel: "go",
+  });
+  assert.deepStrictEqual(parseArgs(["gui"], "reply9842", darwin), {
+    kind: "gui",
+    args: [],
+    channel: "go",
+  });
+  assert.deepStrictEqual(parseArgs(["--rs", "cli", "-h"], "reply9842", darwin), {
+    kind: "cli",
+    args: ["-h"],
+    channel: "rs",
+  });
 });
 
 // ---- 缓存隔离 ----
@@ -140,9 +269,280 @@ test("rs 缓存路径含 /rs/，Go 路径保持原样", (t) => {
   assert.ok(!go.includes(`${path.sep}rs${path.sep}`), "Go 缓存路径不得混入 rs");
 });
 
-test("rs 通道的 gui 在任何平台都没有产物", () => {
-  assert.strictEqual(artifactName("gui", "rs"), null);
+test("rs 通道的 gui 资产名：darwin-arm64 是 .app zip，其它平台 null", () => {
+  assert.strictEqual(RS_GUI_ASSET, "gui-darwin-arm64.zip");
+  assert.strictEqual(artifactName("gui", "rs", "darwin", "arm64"), "gui-darwin-arm64.zip");
+  assert.strictEqual(artifactName("gui", "rs", "darwin", "x64"), null);
+  assert.strictEqual(artifactName("gui", "rs", "linux", "arm64"), null);
+  assert.strictEqual(artifactName("gui", "rs", "win32", "x64"), null);
+  // Go 通道的 GUI 命名不受影响
+  assert.strictEqual(artifactName("gui", "go", "darwin", "arm64"), "gui-darwin-arm64");
+  assert.strictEqual(artifactName("gui", "go", "linux", "arm64"), null);
 });
+
+test("rs GUI 缓存路径：app 目录 + 原始 zip（与 cli/server 同层隔离）", () => {
+  const root = path.join("/tmp", "reply9842-cache");
+  assert.strictEqual(
+    rsGuiAppPath("0.2.1", root),
+    path.join(root, "rs", "0.2.1", "gui", "reply9842.app"),
+  );
+  assert.strictEqual(
+    rsGuiZipPath("0.2.1", root),
+    path.join(root, "rs", "0.2.1", "gui-darwin-arm64.zip"),
+  );
+  assert.strictEqual(
+    binaryPath("gui", "0.2.1", "rs", { cacheRoot: root, ...DARWIN_ARM64 }),
+    rsGuiAppPath("0.2.1", root),
+  );
+  assert.strictEqual(
+    binaryPath("gui", "0.2.1", "rs", { cacheRoot: root, platform: "linux", arch: "x64" }),
+    null,
+  );
+});
+
+test("ensureRsGui：非 darwin-arm64 明确报「Rust GUI 目前只有 macOS 版本」且不联网", async () => {
+  const dir = mkTmpDir();
+  try {
+    for (const [platform, arch] of [["linux", "x64"], ["win32", "x64"], ["darwin", "x64"]]) {
+      let fetched = 0;
+      await assert.rejects(
+        ensureRsGui("0.2.1", {
+          cacheRoot: dir,
+          platform,
+          arch,
+          fetchImpl: async () => {
+            fetched++;
+            throw new Error("不应联网");
+          },
+        }),
+        /Rust GUI 目前只有 macOS 版本/,
+        `${platform}/${arch} 必须明确拒绝`,
+      );
+      assert.strictEqual(fetched, 0, "平台不支持时不能发任何请求");
+    }
+  } finally {
+    rmDir(dir);
+  }
+});
+
+test("ensureRsGui：已有 .app 目录直接复用，零网络零解压", async () => {
+  const dir = mkTmpDir();
+  try {
+    const appPath = rsGuiAppPath("0.2.1", dir);
+    const marker = path.join(appPath, "Contents", "Info.plist");
+    fs.mkdirSync(path.dirname(marker), { recursive: true });
+    fs.writeFileSync(marker, "<plist/>");
+
+    let fetched = 0;
+    const got = await ensureRsGui("0.2.1", {
+      cacheRoot: dir,
+      ...DARWIN_ARM64,
+      prefixes: [""],
+      fetchImpl: async () => {
+        fetched++;
+        throw new Error("缓存命中不应联网");
+      },
+    });
+    assert.strictEqual(got, appPath);
+    assert.strictEqual(fetched, 0);
+    assert.ok(fs.existsSync(marker), "缓存命中不能破坏已有 bundle");
+    assert.ok(!fs.existsSync(rsGuiZipPath("0.2.1", dir)), "缓存命中不应产生 zip");
+  } finally {
+    rmDir(dir);
+  }
+});
+
+test("ensureRsGui：已知 assets 不含 gui zip → 报缺产物，不下载", async () => {
+  const dir = mkTmpDir();
+  try {
+    let fetched = 0;
+    await assert.rejects(
+      ensureRsGui("0.2.1", {
+        cacheRoot: dir,
+        ...DARWIN_ARM64,
+        assets: ["cli-darwin-arm64", "server-darwin-arm64"],
+        prefixes: [""],
+        fetchImpl: async () => {
+          fetched++;
+          throw new Error("不应联网");
+        },
+      }),
+      /Rust 金丝雀版 v0\.2\.1 没有 gui-darwin-arm64\.zip/,
+    );
+    assert.strictEqual(fetched, 0);
+  } finally {
+    rmDir(dir);
+  }
+});
+
+test(
+  "ensureRsGui：下载 zip → 解压成 gui/reply9842.app（SHA256 校验）",
+  { skip: process.platform !== "darwin" },
+  async () => {
+    const dir = mkTmpDir();
+    try {
+      const fixture = makeGuiZip(dir);
+      const zipBytes = fs.readFileSync(fixture);
+      const sha = crypto.createHash("sha256").update(zipBytes).digest("hex");
+      const urls = [];
+      const fetchImpl = async (url) => {
+        urls.push(url);
+        if (url.endsWith("/SHA256SUMS.txt")) {
+          return { ok: true, status: 200, text: async () => `${sha}  ${RS_GUI_ASSET}\n` };
+        }
+        if (url.endsWith(`/${RS_GUI_ASSET}`)) {
+          return httpResponse({
+            headers: { "content-length": zipBytes.length },
+            body: zipBytes,
+          });
+        }
+        throw new Error(`unexpected URL: ${url}`);
+      };
+
+      const appPath = await ensureRsGui("0.2.1", {
+        cacheRoot: dir,
+        ...DARWIN_ARM64,
+        prefixes: [""],
+        fetchImpl,
+      });
+
+      assert.strictEqual(
+        appPath,
+        path.join(dir, "rs", "0.2.1", "gui", "reply9842.app"),
+      );
+      assert.ok(fs.statSync(appPath).isDirectory());
+      assert.ok(
+        fs.existsSync(path.join(appPath, "Contents", "Info.plist")),
+        "bundle 结构必须完整保留",
+      );
+      assert.ok(fs.existsSync(rsGuiZipPath("0.2.1", dir)), "zip 应留作缓存");
+      assert.ok(urls.some((u) => u.endsWith(`/${RS_GUI_ASSET}`)));
+      assert.ok(urls.some((u) => u.endsWith("/SHA256SUMS.txt")));
+      assert.ok(!fs.readdirSync(path.join(dir, "rs", "0.2.1")).some((n) => n.startsWith(".gui-extract-")),
+        "临时解压目录必须清理");
+    } finally {
+      rmDir(dir);
+    }
+  },
+);
+
+test("extractZip：ditto 失败回退 unzip -o（先清空半成品目录）", async () => {
+  const dir = mkTmpDir();
+  try {
+    const dest = path.join(dir, "out");
+    fs.mkdirSync(dest, { recursive: true });
+    fs.writeFileSync(path.join(dest, "half-bundle"), "x");
+    const calls = [];
+    const run = async (cmd, args) => {
+      calls.push([cmd, ...args]);
+      if (cmd === "ditto") throw new Error("ditto failed");
+    };
+
+    await extractZip("/tmp/gui.zip", dest, { platform: "darwin", run });
+
+    assert.deepStrictEqual(calls, [
+      ["ditto", "-x", "-k", "/tmp/gui.zip", dest],
+      ["unzip", "-o", "/tmp/gui.zip", "-d", dest],
+    ]);
+    assert.ok(fs.statSync(dest).isDirectory(), "回退前应重建目标目录");
+    assert.ok(!fs.existsSync(path.join(dest, "half-bundle")), "半成品必须清掉");
+  } finally {
+    rmDir(dir);
+  }
+});
+
+test("launchRsGui：spawn open <app>，等 spawn 成功即返回", async () => {
+  const spawned = [];
+  await launchRsGui("/tmp/reply9842.app", { spawnImpl: recordingSpawn(spawned) });
+  assert.deepStrictEqual(spawned, [
+    { cmd: "open", args: ["/tmp/reply9842.app"], options: { stdio: "ignore" } },
+  ]);
+});
+
+test("launchRsGui：dry-run 只打印解析到的 app 路径，不 spawn", async () => {
+  const spawned = [];
+  const lines = [];
+  await launchRsGui("/tmp/reply9842.app", {
+    spawnImpl: recordingSpawn(spawned),
+    dryRun: true,
+    log: (line) => lines.push(line),
+  });
+  assert.strictEqual(spawned.length, 0);
+  assert.match(lines.join(""), /\[dry-run\] 将打开 \/tmp\/reply9842\.app/);
+});
+
+test(
+  "CLI 集成：--rs 裸跑（darwin-arm64）默认 GUI；dry-run 不 open",
+  { skip: process.platform !== "darwin" || process.arch !== "arm64" },
+  () => {
+    const dir = mkTmpDir();
+    try {
+      const root = path.join(dir, "reply9842");
+      const appPath = rsGuiAppPath("0.2.1", root);
+      fs.mkdirSync(appPath, { recursive: true });
+      const bin = path.join(__dirname, "..", "bin", "reply9842.js");
+      const r = spawnSync(process.execPath, [bin, "--rs"], {
+        encoding: "utf8",
+        env: {
+          ...process.env,
+          XDG_CACHE_HOME: dir,
+          [RS_VERSION_ENV]: "0.2.1",
+          [GUI_DRY_RUN_ENV]: "1",
+        },
+      });
+      assert.strictEqual(r.status, 0, r.stderr);
+      assert.match(r.stderr, /\[dry-run\] 将打开 /);
+      assert.ok(r.stderr.includes(appPath), "应打印解析到的 app 路径");
+    } finally {
+      rmDir(dir);
+    }
+  },
+);
+
+test(
+  "CLI 集成：--rs gui -h 显示「下载并打开 macOS .app（darwin-arm64）」",
+  { skip: process.platform !== "darwin" || process.arch !== "arm64" },
+  () => {
+    const dir = mkTmpDir();
+    try {
+      const bin = path.join(__dirname, "..", "bin", "reply9842.js");
+      const r = spawnSync(process.execPath, [bin, "--rs", "gui", "-h"], {
+        encoding: "utf8",
+        env: { ...process.env, XDG_CACHE_HOME: dir },
+      });
+      assert.strictEqual(r.status, 0, r.stderr);
+      assert.match(r.stderr, /下载并打开 macOS \.app（darwin-arm64）/);
+      assert.match(r.stderr, /reply9842 --rs\s+# darwin-arm64：打开 GUI；其它平台：CLI/);
+    } finally {
+      rmDir(dir);
+    }
+  },
+);
+
+test(
+  "CLI 集成：无参默认启动 GUI（darwin 上不再默认 CLI）",
+  { skip: process.platform !== "darwin" || !["x64", "arm64"].includes(process.arch) },
+  () => {
+    const dir = mkTmpDir();
+    try {
+      const name = artifactName("gui", "go");
+      assert.ok(name, "darwin 必须有 GUI 产物");
+      const binPath = path.join(dir, "reply9842", binaryVersion(), name);
+      fs.mkdirSync(path.dirname(binPath), { recursive: true });
+      fs.writeFileSync(binPath, "#!/bin/sh\necho GUI_OK\n");
+      fs.chmodSync(binPath, 0o755);
+
+      const r = spawnSync(process.execPath, [path.join(__dirname, "..", "bin", "reply9842.js")], {
+        encoding: "utf8",
+        env: { ...process.env, XDG_CACHE_HOME: dir },
+      });
+      assert.strictEqual(r.status, 0, r.stderr);
+      assert.match(r.stdout, /GUI_OK/, "无参必须执行 GUI，而不是 CLI");
+    } finally {
+      rmDir(dir);
+    }
+  },
+);
 
 test("rs 下载/校验 URL 用 rs-v<version> tag，Go 通道仍用 v<version>", () => {
   assert.strictEqual(RS_RELEASE_REPO, "jixoai/reply9842");
