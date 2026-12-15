@@ -15,6 +15,8 @@ const {
   GUI_DRY_RUN_ENV,
   RS_DEFAULT_VERSION,
   RS_GUI_ASSET,
+  RS_GUI_ASSET_WINDOWS,
+  RS_GUI_EXE,
   RS_RELEASE_REPO,
   RS_RELEASES_API,
   RS_TAG_PREFIX,
@@ -33,6 +35,7 @@ const {
   resolveRsVersion,
   rsDownloadFailed,
   rsGuiAppPath,
+  rsGuiAsset,
   rsGuiZipPath,
   rsLatestPath,
   rsMissingArtifact,
@@ -51,6 +54,7 @@ function rmDir(dir) {
 }
 
 const DARWIN_ARM64 = { platform: "darwin", arch: "arm64" };
+const WIN32_X64 = { platform: "win32", arch: "x64" };
 
 /** 用 ditto 造一个与真实资产结构一致的小 zip：顶层 reply9842.app/。 */
 function makeGuiZip(dir) {
@@ -88,6 +92,40 @@ function recordingSpawn(spawned) {
     const child = new EventEmitter();
     process.nextTick(() => child.emit("spawn"));
     return child;
+  };
+}
+
+/**
+ * 假解压：记录命令，并在 tar 的目标目录里写入指定相对路径的 exe。
+ * files 为空表示 zip 里没有 exe；传多个相对路径用来模拟「找到多个 exe」。
+ */
+function fakeExtractRun(calls, files = [RS_GUI_EXE]) {
+  return async (cmd, args) => {
+    calls.push([cmd, ...args]);
+    if (cmd !== "tar") return;
+    const dest = args[args.length - 1];
+    for (const rel of files) {
+      const file = path.join(dest, rel);
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file, "MZ fake reply9842");
+    }
+  };
+}
+
+/** 假 fetch：checksums 404（best-effort），zip 返回给定字节。 */
+function winZipFetch(zipBytes, onFetch = () => {}) {
+  return async (url) => {
+    onFetch(url);
+    if (url.endsWith("/SHA256SUMS.txt")) {
+      return { ok: false, status: 404, text: async () => "" };
+    }
+    if (url.endsWith(`/${RS_GUI_ASSET_WINDOWS}`)) {
+      return httpResponse({
+        headers: { "content-length": zipBytes.length },
+        body: zipBytes,
+      });
+    }
+    throw new Error(`unexpected URL: ${url}`);
   };
 }
 
@@ -200,13 +238,15 @@ test("--rs gui 的多余参数 → 报错（Rust GUI 没有 CLI 参数）", () =
 
 // ---- 默认 kind 选择矩阵 ----
 
-test("默认 kind：go/darwin→gui，go/linux→cli，rs/darwin→gui，rs/linux→cli", () => {
+test("默认 kind：go/darwin→gui，go/linux→cli，rs/darwin 与 rs/win32→gui，rs/linux→cli", () => {
   assert.strictEqual(defaultKind("go", "darwin", "arm64"), "gui");
   assert.strictEqual(defaultKind("go", "darwin", "x64"), "gui");
   assert.strictEqual(defaultKind("go", "win32", "x64"), "gui");
   assert.strictEqual(defaultKind("go", "linux", "x64"), "cli");
   assert.strictEqual(defaultKind("rs", "darwin", "arm64"), "gui");
   assert.strictEqual(defaultKind("rs", "darwin", "x64"), "cli");
+  assert.strictEqual(defaultKind("rs", "win32", "x64"), "gui");
+  assert.strictEqual(defaultKind("rs", "win32", "arm64"), "cli");
   assert.strictEqual(defaultKind("rs", "linux", "x64"), "cli");
 
   const opts = (platform, arch) => ({ platform, arch });
@@ -221,6 +261,11 @@ test("默认 kind：go/darwin→gui，go/linux→cli，rs/darwin→gui，rs/linu
     channel: "go",
   });
   assert.deepStrictEqual(parseArgs(["--rs"], "reply9842", opts("darwin", "arm64")), {
+    kind: "gui",
+    args: [],
+    channel: "rs",
+  });
+  assert.deepStrictEqual(parseArgs(["--rs"], "reply9842", opts("win32", "x64")), {
     kind: "gui",
     args: [],
     channel: "rs",
@@ -269,30 +314,47 @@ test("rs 缓存路径含 /rs/，Go 路径保持原样", (t) => {
   assert.ok(!go.includes(`${path.sep}rs${path.sep}`), "Go 缓存路径不得混入 rs");
 });
 
-test("rs 通道的 gui 资产名：darwin-arm64 是 .app zip，其它平台 null", () => {
+test("rs 通道的 gui 资产名：darwin-arm64 / windows-amd64，其它平台 null", () => {
   assert.strictEqual(RS_GUI_ASSET, "gui-darwin-arm64.zip");
+  assert.strictEqual(RS_GUI_ASSET_WINDOWS, "gui-windows-amd64.zip");
+  assert.strictEqual(rsGuiAsset("darwin", "arm64"), RS_GUI_ASSET);
+  assert.strictEqual(rsGuiAsset("win32", "x64"), RS_GUI_ASSET_WINDOWS);
   assert.strictEqual(artifactName("gui", "rs", "darwin", "arm64"), "gui-darwin-arm64.zip");
+  assert.strictEqual(artifactName("gui", "rs", "win32", "x64"), "gui-windows-amd64.zip");
   assert.strictEqual(artifactName("gui", "rs", "darwin", "x64"), null);
+  assert.strictEqual(artifactName("gui", "rs", "win32", "arm64"), null);
   assert.strictEqual(artifactName("gui", "rs", "linux", "arm64"), null);
-  assert.strictEqual(artifactName("gui", "rs", "win32", "x64"), null);
   // Go 通道的 GUI 命名不受影响
   assert.strictEqual(artifactName("gui", "go", "darwin", "arm64"), "gui-darwin-arm64");
+  assert.strictEqual(artifactName("gui", "go", "win32", "x64"), "gui-windows-amd64.exe");
   assert.strictEqual(artifactName("gui", "go", "linux", "arm64"), null);
 });
 
-test("rs GUI 缓存路径：app 目录 + 原始 zip（与 cli/server 同层隔离）", () => {
+test("rs GUI 缓存路径：macOS 是 app 目录，Windows 是 exe（与 cli/server 同层隔离）", () => {
   const root = path.join("/tmp", "reply9842-cache");
   assert.strictEqual(
-    rsGuiAppPath("0.2.3", root),
+    rsGuiAppPath("0.2.3", root, "darwin"),
     path.join(root, "rs", "0.2.3", "gui", "reply9842.app"),
   );
   assert.strictEqual(
-    rsGuiZipPath("0.2.3", root),
+    rsGuiZipPath("0.2.3", root, "darwin", "arm64"),
     path.join(root, "rs", "0.2.3", "gui-darwin-arm64.zip"),
   );
   assert.strictEqual(
     binaryPath("gui", "0.2.3", "rs", { cacheRoot: root, ...DARWIN_ARM64 }),
-    rsGuiAppPath("0.2.3", root),
+    rsGuiAppPath("0.2.3", root, "darwin"),
+  );
+  assert.strictEqual(
+    rsGuiAppPath("0.2.3", root, "win32"),
+    path.join(root, "rs", "0.2.3", "gui", "reply9842.exe"),
+  );
+  assert.strictEqual(
+    rsGuiZipPath("0.2.3", root, "win32", "x64"),
+    path.join(root, "rs", "0.2.3", "gui-windows-amd64.zip"),
+  );
+  assert.strictEqual(
+    binaryPath("gui", "0.2.3", "rs", { cacheRoot: root, ...WIN32_X64 }),
+    rsGuiAppPath("0.2.3", root, "win32"),
   );
   assert.strictEqual(
     binaryPath("gui", "0.2.3", "rs", { cacheRoot: root, platform: "linux", arch: "x64" }),
@@ -300,10 +362,10 @@ test("rs GUI 缓存路径：app 目录 + 原始 zip（与 cli/server 同层隔�
   );
 });
 
-test("ensureRsGui：非 darwin-arm64 明确报「Rust GUI 目前只有 macOS 版本」且不联网", async () => {
+test("ensureRsGui：非 darwin-arm64 / windows-amd64 明确报「Rust GUI 目前只有 macOS 与 Windows 版本」且不联网", async () => {
   const dir = mkTmpDir();
   try {
-    for (const [platform, arch] of [["linux", "x64"], ["win32", "x64"], ["darwin", "x64"]]) {
+    for (const [platform, arch] of [["linux", "x64"], ["win32", "arm64"], ["darwin", "x64"]]) {
       let fetched = 0;
       await assert.rejects(
         ensureRsGui("0.2.3", {
@@ -315,7 +377,7 @@ test("ensureRsGui：非 darwin-arm64 明确报「Rust GUI 目前只有 macOS 版
             throw new Error("不应联网");
           },
         }),
-        /Rust GUI 目前只有 macOS 版本/,
+        /Rust GUI 目前只有 macOS 与 Windows 版本/,
         `${platform}/${arch} 必须明确拒绝`,
       );
       assert.strictEqual(fetched, 0, "平台不支持时不能发任何请求");
@@ -328,7 +390,7 @@ test("ensureRsGui：非 darwin-arm64 明确报「Rust GUI 目前只有 macOS 版
 test("ensureRsGui：已有 .app 目录直接复用，零网络零解压", async () => {
   const dir = mkTmpDir();
   try {
-    const appPath = rsGuiAppPath("0.2.3", dir);
+    const appPath = rsGuiAppPath("0.2.3", dir, "darwin");
     const marker = path.join(appPath, "Contents", "Info.plist");
     fs.mkdirSync(path.dirname(marker), { recursive: true });
     fs.writeFileSync(marker, "<plist/>");
@@ -346,7 +408,7 @@ test("ensureRsGui：已有 .app 目录直接复用，零网络零解压", async 
     assert.strictEqual(got, appPath);
     assert.strictEqual(fetched, 0);
     assert.ok(fs.existsSync(marker), "缓存命中不能破坏已有 bundle");
-    assert.ok(!fs.existsSync(rsGuiZipPath("0.2.3", dir)), "缓存命中不应产生 zip");
+    assert.ok(!fs.existsSync(rsGuiZipPath("0.2.3", dir, "darwin", "arm64")), "缓存命中不应产生 zip");
   } finally {
     rmDir(dir);
   }
@@ -370,6 +432,174 @@ test("ensureRsGui：已知 assets 不含 gui zip → 报缺产物，不下载", 
       /Rust 金丝雀版 v0\.2\.3 没有 gui-darwin-arm64\.zip/,
     );
     assert.strictEqual(fetched, 0);
+  } finally {
+    rmDir(dir);
+  }
+});
+
+test("ensureRsGui（windows）：tar 解压 → 定位 exe → 成品目录；二次调用零网络零解压", async () => {
+  const dir = mkTmpDir();
+  try {
+    const calls = [];
+    const zipBytes = Buffer.from("PK fake windows gui zip");
+    let fetches = 0;
+    const got = await ensureRsGui("0.2.3", {
+      cacheRoot: dir,
+      ...WIN32_X64,
+      prefixes: [""],
+      fetchImpl: winZipFetch(zipBytes, () => { fetches++; }),
+      run: fakeExtractRun(calls),
+    });
+
+    const guiDir = path.join(dir, "rs", "0.2.3", "gui");
+    assert.strictEqual(got, path.join(guiDir, RS_GUI_EXE));
+    assert.ok(fs.statSync(got).isFile(), "成品目录里必须有 exe");
+    assert.strictEqual(calls.length, 1, "只解压一次（tar）");
+    assert.deepStrictEqual(calls[0].slice(0, 3), [
+      "tar",
+      "-xf",
+      rsGuiZipPath("0.2.3", dir, "win32", "x64"),
+    ]);
+    assert.strictEqual(calls[0][3], "-C");
+    assert.ok(
+      calls[0][4].startsWith(path.join(dir, "rs", "0.2.3", ".gui-extract-")),
+      "必须先解压到同卷临时目录",
+    );
+    assert.ok(
+      fs.existsSync(rsGuiZipPath("0.2.3", dir, "win32", "x64")),
+      "zip 应留作缓存",
+    );
+    assert.ok(
+      !fs.readdirSync(path.join(dir, "rs", "0.2.3"))
+        .some((n) => n.startsWith(".gui-extract-")),
+      "临时解压目录必须清理",
+    );
+
+    const before = fetches;
+    let runCalls = 0;
+    const again = await ensureRsGui("0.2.3", {
+      cacheRoot: dir,
+      ...WIN32_X64,
+      prefixes: [""],
+      fetchImpl: async () => {
+        fetches++;
+        throw new Error("缓存命中不应联网");
+      },
+      run: async () => {
+        runCalls++;
+        throw new Error("缓存命中不应解压");
+      },
+    });
+    assert.strictEqual(again, got);
+    assert.strictEqual(fetches, before, "二次调用零网络");
+    assert.strictEqual(runCalls, 0, "二次调用零解压");
+  } finally {
+    rmDir(dir);
+  }
+});
+
+test("ensureRsGui（windows）：exe 在顶层子目录内也能定位，成品保留相对结构", async () => {
+  const dir = mkTmpDir();
+  try {
+    const calls = [];
+    const nested = path.join("reply9842-windows-amd64", RS_GUI_EXE);
+    const got = await ensureRsGui("0.2.3", {
+      cacheRoot: dir,
+      ...WIN32_X64,
+      prefixes: [""],
+      fetchImpl: winZipFetch(Buffer.from("PK fake windows gui zip")),
+      run: fakeExtractRun(calls, [nested]),
+    });
+    assert.strictEqual(
+      got,
+      path.join(dir, "rs", "0.2.3", "gui", "reply9842-windows-amd64", RS_GUI_EXE),
+    );
+    assert.ok(fs.existsSync(got), "子目录里的 exe 必须能从成品目录定位到");
+  } finally {
+    rmDir(dir);
+  }
+});
+
+test("ensureRsGui（windows）：zip 里没有 exe → 报可操作错误并清理临时目录", async () => {
+  const dir = mkTmpDir();
+  try {
+    const calls = [];
+    await assert.rejects(
+      ensureRsGui("0.2.3", {
+        cacheRoot: dir,
+        ...WIN32_X64,
+        prefixes: [""],
+        fetchImpl: winZipFetch(Buffer.from("PK fake empty zip")),
+        run: fakeExtractRun(calls, []),
+      }),
+      /解压 gui-windows-amd64\.zip 后没有找到 reply9842\.exe/,
+    );
+    assert.deepStrictEqual(calls.map((c) => c[0]), ["tar"]);
+    assert.ok(
+      !fs.existsSync(path.join(dir, "rs", "0.2.3", "gui")),
+      "失败时不能留下半成品 gui/",
+    );
+    assert.ok(
+      !fs.readdirSync(path.join(dir, "rs", "0.2.3"))
+        .some((n) => n.startsWith(".gui-extract-")),
+      "临时解压目录必须清理",
+    );
+  } finally {
+    rmDir(dir);
+  }
+});
+
+test("ensureRsGui（windows）：找到多个 exe → 报错并列出候选", async () => {
+  const dir = mkTmpDir();
+  try {
+    const calls = [];
+    await assert.rejects(
+      ensureRsGui("0.2.3", {
+        cacheRoot: dir,
+        ...WIN32_X64,
+        prefixes: [""],
+        fetchImpl: winZipFetch(Buffer.from("PK fake windows gui zip")),
+        run: fakeExtractRun(calls, [RS_GUI_EXE, path.join("nested", RS_GUI_EXE)]),
+      }),
+      (e) => {
+        assert.match(e.message, /找到多个 reply9842\.exe/);
+        assert.match(e.message, /nested/);
+        return true;
+      },
+    );
+    assert.ok(
+      !fs.existsSync(path.join(dir, "rs", "0.2.3", "gui")),
+      "有歧义时不能把半成品 rename 成 gui/",
+    );
+  } finally {
+    rmDir(dir);
+  }
+});
+
+test("extractZip（windows）：tar 失败回退 PowerShell Expand-Archive，并转义单引号", async () => {
+  const dir = mkTmpDir();
+  try {
+    const dest = path.join(dir, "out'put");
+    const zip = path.join(dir, "gui'zip.zip");
+    const calls = [];
+    const run = async (cmd, args) => {
+      calls.push([cmd, ...args]);
+      if (cmd === "tar") throw new Error("tar unavailable");
+    };
+    await extractZip(zip, dest, { platform: "win32", run });
+    const quote = (s) => s.replace(/'/g, "''");
+    assert.deepStrictEqual(calls, [
+      ["tar", "-xf", zip, "-C", dest],
+      [
+        "powershell",
+        "-NoProfile",
+        "-NonInteractive",
+        "-Command",
+        `Expand-Archive -LiteralPath '${quote(zip)}' ` +
+          `-DestinationPath '${quote(dest)}' -Force`,
+      ],
+    ]);
+    assert.ok(fs.statSync(dest).isDirectory(), "回退前应重建目标目录");
   } finally {
     rmDir(dir);
   }
@@ -415,7 +645,10 @@ test(
         fs.existsSync(path.join(appPath, "Contents", "Info.plist")),
         "bundle 结构必须完整保留",
       );
-      assert.ok(fs.existsSync(rsGuiZipPath("0.2.3", dir)), "zip 应留作缓存");
+      assert.ok(
+        fs.existsSync(rsGuiZipPath("0.2.3", dir, "darwin", "arm64")),
+        "zip 应留作缓存",
+      );
       assert.ok(urls.some((u) => u.endsWith(`/${RS_GUI_ASSET}`)));
       assert.ok(urls.some((u) => u.endsWith("/SHA256SUMS.txt")));
       assert.ok(!fs.readdirSync(path.join(dir, "rs", "0.2.3")).some((n) => n.startsWith(".gui-extract-")),
@@ -451,24 +684,81 @@ test("extractZip：ditto 失败回退 unzip -o（先清空半成品目录）", a
   }
 });
 
-test("launchRsGui：spawn open <app>，等 spawn 成功即返回", async () => {
+test("launchRsGui（darwin）：spawn open <app>，等 spawn 成功即返回", async () => {
   const spawned = [];
-  await launchRsGui("/tmp/reply9842.app", { spawnImpl: recordingSpawn(spawned) });
+  await launchRsGui("/tmp/reply9842.app", {
+    platform: "darwin",
+    spawnImpl: recordingSpawn(spawned),
+  });
   assert.deepStrictEqual(spawned, [
     { cmd: "open", args: ["/tmp/reply9842.app"], options: { stdio: "ignore" } },
   ]);
 });
 
-test("launchRsGui：dry-run 只打印解析到的 app 路径，不 spawn", async () => {
+test("launchRsGui（darwin）：dry-run 只打印解析到的 app 路径，不 spawn", async () => {
   const spawned = [];
   const lines = [];
   await launchRsGui("/tmp/reply9842.app", {
+    platform: "darwin",
     spawnImpl: recordingSpawn(spawned),
     dryRun: true,
     log: (line) => lines.push(line),
   });
   assert.strictEqual(spawned.length, 0);
   assert.match(lines.join(""), /\[dry-run\] 将打开 \/tmp\/reply9842\.app/);
+});
+
+test("launchRsGui（windows）：detached spawn exe 并 unref，不经过 open", async () => {
+  const spawned = [];
+  let unrefs = 0;
+  const exe = "C:\\Users\\me\\AppData\\Local\\reply9842\\rs\\0.2.3\\gui\\reply9842.exe";
+  const spawnImpl = (cmd, args, options) => {
+    spawned.push({ cmd, args, options });
+    const child = new EventEmitter();
+    child.unref = () => { unrefs++; };
+    process.nextTick(() => child.emit("spawn"));
+    return child;
+  };
+  await launchRsGui(exe, { platform: "win32", spawnImpl });
+  assert.deepStrictEqual(spawned, [{
+    cmd: exe,
+    args: [],
+    options: { detached: true, stdio: "ignore", windowsHide: false },
+  }]);
+  assert.strictEqual(unrefs, 1, "GUI 必须脱离启动器进程");
+});
+
+test("launchRsGui（windows）：spawn 失败报错并给出手动打开路径", async () => {
+  const exe = "C:\\cache\\reply9842.exe";
+  const spawnImpl = (cmd, args, options) => {
+    const child = new EventEmitter();
+    process.nextTick(() => {
+      child.emit("error", Object.assign(new Error("EACCES"), { code: "EACCES" }));
+    });
+    return child;
+  };
+  await assert.rejects(
+    launchRsGui(exe, { platform: "win32", spawnImpl }),
+    (e) => {
+      assert.match(e.message, /无法打开 GUI：EACCES/);
+      assert.ok(e.message.includes(exe), "必须给出手动打开路径");
+      return true;
+    },
+  );
+});
+
+test("launchRsGui（windows）：dry-run 只打印 exe 路径，不 spawn", async () => {
+  const spawned = [];
+  const lines = [];
+  const exe = "C:\\cache\\reply9842.exe";
+  await launchRsGui(exe, {
+    platform: "win32",
+    spawnImpl: recordingSpawn(spawned),
+    dryRun: true,
+    log: (line) => lines.push(line),
+  });
+  assert.strictEqual(spawned.length, 0);
+  assert.match(lines.join(""), /\[dry-run\] 将打开 .*reply9842\.exe/);
 });
 
 test(
@@ -500,7 +790,7 @@ test(
 );
 
 test(
-  "CLI 集成：--rs gui -h 显示「下载并打开 macOS .app（darwin-arm64）」",
+  "CLI 集成：--rs gui -h 显示「下载并打开 GUI（darwin-arm64 为 .app；windows-amd64 为 .exe）」",
   { skip: process.platform !== "darwin" || process.arch !== "arm64" },
   () => {
     const dir = mkTmpDir();
@@ -511,8 +801,8 @@ test(
         env: { ...process.env, XDG_CACHE_HOME: dir },
       });
       assert.strictEqual(r.status, 0, r.stderr);
-      assert.match(r.stderr, /下载并打开 macOS \.app（darwin-arm64）/);
-      assert.match(r.stderr, /reply9842 --rs\s+# darwin-arm64：打开 GUI；其它平台：CLI/);
+      assert.match(r.stderr, /下载并打开 GUI（darwin-arm64 为 \.app；windows-amd64 为 \.exe）/);
+      assert.match(r.stderr, /reply9842 --rs\s+# darwin-arm64 \/ windows-amd64：打开 GUI；其它平台：CLI/);
     } finally {
       rmDir(dir);
     }
