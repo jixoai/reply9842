@@ -60,11 +60,11 @@ on:
         type: string
         default: "next"
       binary_version:
-        description: "Go 二进制版本（缺省时删除 package.json 的 binaryVersion，跟随包版本）"
+        description: "Go 二进制版本（缺省时删除 package.json 的 binaryVersion，跟随包版本；prerelease 发布必填，留空会被拒绝）"
         type: string
         required: false
       runner_labels:
-        description: '主构建 job 的 runner 标签（JSON 数组，例如 ["self-hosted","macOS"]；缺省 ["ubuntu-latest"]）'
+        description: '主构建 job 的 runner 标签（JSON 数组，例如 ["self-hosted","macOS"]；缺省 ["ubuntu-latest"]；仅 Unix-like 标签）'
         type: string
         default: '["ubuntu-latest"]'
 
@@ -403,7 +403,7 @@ jobs:
             const p = JSON.parse(fs.readFileSync("package.json", "utf8"));
             p.version = process.env.VERSION.replace(/^v/, "");
             // 正常 tag 发布时二进制版本恒等于 tag 版本，必须清掉金丝雀期手工写的钉子；
-            // 金丝雀发布不走这个 workflow，所以手工值会保留。
+            // 金丝雀发布走下面的 npm-canary job，不经过这个步骤，所以手工值会保留。
             delete p.binaryVersion;
             fs.writeFileSync("package.json", JSON.stringify(p, null, 2) + "\n");
             console.log("version ->", p.version);
@@ -480,12 +480,18 @@ jobs:
               console.error("npm_version 不合法（实际值：" + JSON.stringify(v) + "）");
               process.exit(1);
             }
-            p.version = v;
             const bv = (process.env.BINARY_VERSION || "").trim();
+            if (v.includes("-") && !bv) {
+              console.error("prerelease 版本 " + v + " 必须显式传 binary_version（例如 -f binary_version=0.7.3）；" +
+                "否则 Go 通道会去下载不存在的 v" + v + " release，导致 404。" +
+                "若要跟随包版本，请用非 prerelease 的正式版本号。");
+              process.exit(1);
+            }
+            p.version = v;
             if (bv) {
               p.binaryVersion = bv;
             } else {
-              delete p.binaryVersion;   // 留空则跟随包版本
+              delete p.binaryVersion;   // 正式版留空则跟随包版本
             }
             fs.writeFileSync("package.json", JSON.stringify(p, null, 2) + "\n");
             console.log("version ->", p.version);
