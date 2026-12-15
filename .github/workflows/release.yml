@@ -2,21 +2,23 @@ name: Release
 
 # 打 tag（v*）时：构建全平台产物 → GitHub Release → npm（OIDC Trusted Publishing）
 #
-# ── 为什么要单 job + self-hosted ──────────────────────────────────────────
+# ── 为什么要单 job ────────────────────────────────────────────────────────
 # 早期版本把 16 个产物摊成 16 个 matrix job。实测本地串行交叉编译全部平台只要
 # 100 秒（本机 8 核首次冷缓存；热缓存 ~10s，改后并发版热缓存 ~4.4s），而 16 个
 # job 每个都要 checkout + setup-go + 拉 Go 缓存 + 启动 runner，单次发布烧掉约
 # 15 分钟免费额度。本项目的 Go 交叉编译不需要各平台 runner（CGO_ENABLED=0，
 # 纯 Go），所以合成一个 job 反而快且省。
 #
-# runner 选择：优先 self-hosted（jixoai 组织级 mac-ext-01，常驻且已有模块缓存），
-# 官方托管 runner 作为兜底——self-hosted 掉线时 CI 仍能跑完。
+# runner 选择：runs-on 用**特征标签**（如 [self-hosted, macOS]）表达需求，由
+# GitHub 自动分配，不绑定任何具体机器。发布构建是跨平台交叉编译，缺省跑在
+# GitHub-hosted ubuntu-latest（始终可用）；想用自建 runner 的常驻模块/构建
+# 缓存时，在 workflow_dispatch 里传 runner_labels（例如 ["self-hosted","macOS"]）。
 #
 # ── 为什么是「单 job 内并发」而不是「多 job 并行」（2026-11-13 定稿） ──────
 # 单 job 串行 for 循环的问题是只吃一个核：本机 8 核实测 16 个产物串行
 # 9.0-10.2s（热缓存），期间 7 个核在睡觉。但把它摊回 matrix 是错的解法：
-#   - self-hosted 只有一台机器，多个 job 会在同一台 runner 上排队（job 之间没有
-#     共享缓存优势，却各自 checkout + setup-go），总墙钟时间不会变短；
+#   - 自建 runner 通常只有一台机器，多个 job 会在同一台 runner 上排队（job 之间
+#     没有共享缓存优势，却各自 checkout + setup-go），总墙钟时间不会变短；
 #   - 每个 matrix job 在官方 runner 上都单独计费，回到「15 分钟额度」老路。
 # 所以并发放在 job 内部（xargs -P），并发度按实际核数探测，官方 2 核 runner
 # 上自然退化成 2，不会被拖垮。详见 Build all platforms 步骤的注释。
@@ -24,10 +26,10 @@ name: Release
 # 冷缓存下的真实收益（2026-11-13 本机 8 核实测，含机器其它负载）：
 #   串行 108s / 并发 97s —— 只快 12%。原因不是并发无效，而是 16 个产物只有
 #   6 种 (OS,arch) 依赖图，冷缓存时 8 路会同时把同一份依赖图各编一遍，CPU
-#   时间反而从 360s 涨到 434s。所以本改动的价值主要在**热缓存**场景（self-hosted
-#   常驻、go 模块与 build cache 都在，实测 2.2 倍），这与 mac-ext-01 的实际
-#   使用方式一致（它是常驻 runner，不是每次新开）。冷缓存下并发也不会更慢到
-#   不可接受，故无需为它做两阶段预热（那会让热路径多花一次空转）。
+#   时间反而从 360s 涨到 434s。所以本改动的价值主要在**热缓存**场景（自建
+#   runner 常驻、go 模块与 build cache 都在，实测 2.2 倍；前提是常驻而不是
+#   每次新开）。冷缓存下并发也不会更慢到不可接受，故无需为它做两阶段预热
+#   （那会让热路径多花一次空转）。
 #
 # ── npm Trusted Publishing ────────────────────────────────────────────────
 # npmjs.com → reply9842 → Settings → Trusted Publisher 必须与本文件严格一致：
@@ -61,67 +63,18 @@ on:
         description: "Go 二进制版本（缺省时删除 package.json 的 binaryVersion，跟随包版本）"
         type: string
         required: false
+      runner_labels:
+        description: '主构建 job 的 runner 标签（JSON 数组，例如 ["self-hosted","macOS"]；缺省 ["ubuntu-latest"]）'
+        type: string
+        default: '["ubuntu-latest"]'
 
 permissions:
   contents: write
 
 jobs:
-  # ── runner 选择 ───────────────────────────────────────────────────────────
-  #
-  # GitHub 的 runs-on 数组是 **AND**（runner 必须同时具备所有标签），不是优先
-  # 级列表。所以 `[self-hosted, ubuntu-latest]` 永远匹配不到任何 runner——这
-  # 一点很容易想当然，2026-11-13 差点因此把发布彻底卡死。
-  #
-  # 唯一可行的兜底：先用一个极轻的 job 探测，再决定主 job 去哪跑。
-  # 探测本身跑官方 runner（几秒）。
-  #
-  # 探测逻辑的坑（2026-11-13 实证翻车）：
-  #  - GITHUB_TOKEN 没有 admin:org 权限，/actions/runners 返回 403，gh 把
-  #    **错误体打到 stdout**；早先写的 `| grep -qv '^0$'` 见到非 "0" 行就
-  #    判定「有 runner」，日志打印「self-hosted 在线」后 job 卡 queued 22 分钟。
-  #  - 且 API 报 online ≠ runner 接得了活：实测 runner 进程活着、broker 长轮询
-  #    正常，07:59 一次 TLS 抖动后静默挂死，API 仍报 online。
-  #
-  # 所以探测只做「尽力优先」，真正的安全网是主 job 的 timeout-minutes：
-  # 卡在排队阶段时 timeout 不生效，因此改用 step 级 30 分钟上限之外，还要
-  # 接受「最坏情况手动重跑」。官方 runner 兜底能力已在没有 self-hosted 的
-  # 仓库验证过（v0.1.0 用 ubuntu-latest 跑通过）。
-  pick-runner:
-    name: Pick runner
-    runs-on: ubuntu-latest
-    outputs:
-      label: ${{ steps.pick.outputs.label }}
-    steps:
-      - id: pick
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          set -eu
-          # 用 python 严格解析 JSON：API 失败（403 错误体）必须与「0 个 runner」
-          # 同等对待，绝不能因为 stdout 里有字就当成有 runner。
-          resp="$(gh api repos/${{ github.repository }}/actions/runners 2>/dev/null || true)"
-          online="$(printf '%s' "$resp" | python3 -c '
-          import json,sys
-          try:
-              d=json.load(sys.stdin)
-              rs=d.get("runners") or []
-              print(sum(1 for r in rs if r.get("status")=="online"))
-          except Exception:
-              print(-1)   # 非合法 JSON / 403 错误体 → 视为不可用
-          ')"
-          echo "online runner 数: $online"
-          if [ "$online" -gt 0 ] 2>/dev/null; then
-            echo "label=self-hosted" >> "$GITHUB_OUTPUT"
-            echo "→ self-hosted（$online 个 online）"
-          else
-            echo "label=ubuntu-latest" >> "$GITHUB_OUTPUT"
-            echo "→ ubuntu-latest（online=${online}）"
-          fi
-
   release:
     name: Build and publish
-    needs: pick-runner
-    runs-on: ${{ needs.pick-runner.outputs.label }}
+    runs-on: ${{ fromJSON(inputs.runner_labels || '["ubuntu-latest"]') }}
     timeout-minutes: 30
 
     steps:
@@ -172,7 +125,7 @@ jobs:
           # ── 并发度探测（自适应核数） ────────────────────────────────────
           # 探测顺序按「哪台机器都可能跑」排：
           #   nproc        → coreutils（Linux / 官方 runner）
-          #   getconf      → macOS 自带，返回逻辑核数（self-hosted mac-ext-01 走这条）
+          #   getconf      → macOS 自带，返回逻辑核数（macOS runner 走这条）
           #   sysctl       → macOS 兜底
           # 注意 macOS 默认**没有 nproc**（2026-11-13 本机实测确认），只写 nproc
           # 会让 self-hosted 一路掉到 fallback，等于没并发。
@@ -299,8 +252,8 @@ jobs:
           #  1) 格式层——全部 16 个产物都用 file 看一遍，确认架构/子系统正确
           #  2) 执行层——只跑「宿主平台 + 宿主架构」那一份
           #
-          # 第 2 层不能写死 cli-darwin-arm64：pick-runner 回退到 ubuntu-latest
-          # 时那是个 Mach-O，Linux 执行会报 Exec format error（exit 126），
+          # 第 2 层不能写死 cli-darwin-arm64：缺省 runner 是 ubuntu-latest，
+          # 那是个 Mach-O，Linux 执行会报 Exec format error（exit 126），
           # 而这一步排在发 Release 之前，会连带挡掉整个发版。2026-11-13 实证。
           for f in dist/*; do
             file "$f" | sed 's/^/  /'
