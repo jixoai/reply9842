@@ -834,21 +834,21 @@ test(
   },
 );
 
-test("rs 下载/校验 URL 用 rs-v<version> tag，Go 通道仍用 v<version>", () => {
-  assert.strictEqual(RS_RELEASE_REPO, "jixoai/reply9842");
-  assert.strictEqual(RS_TAG_PREFIX, "rs-v");
+test("rs 下载/校验 URL 直连 rs 仓库的 v<version> tag，Go 通道仍用本仓库 v<version>", () => {
+  assert.strictEqual(RS_RELEASE_REPO, "jixoai/reply9842-rs");
+  assert.strictEqual(RS_TAG_PREFIX, "v");
   assert.strictEqual(
     RS_RELEASES_API,
-    "https://api.github.com/repos/jixoai/reply9842/releases?per_page=100",
+    "https://api.github.com/repos/jixoai/reply9842-rs/releases?per_page=100",
   );
-  assert.match(RS_RELEASES_API, /\?per_page=100$/, "必须一次拿够 release，避免翻页漏掉 rs-v*");
+  assert.match(RS_RELEASES_API, /\?per_page=100$/, "必须一次拿够 release，避免翻页漏掉更早的 v*");
   assert.strictEqual(
     releaseUrl("0.1.0", "cli-darwin-arm64", "rs"),
-    "https://github.com/jixoai/reply9842/releases/download/rs-v0.1.0/cli-darwin-arm64",
+    "https://github.com/jixoai/reply9842-rs/releases/download/v0.1.0/cli-darwin-arm64",
   );
   assert.strictEqual(
     checksumsUrl("0.1.0", "rs"),
-    "https://github.com/jixoai/reply9842/releases/download/rs-v0.1.0/SHA256SUMS.txt",
+    "https://github.com/jixoai/reply9842-rs/releases/download/v0.1.0/SHA256SUMS.txt",
   );
   assert.strictEqual(
     releaseUrl("0.7.3", "cli-darwin-arm64"),
@@ -858,13 +858,13 @@ test("rs 下载/校验 URL 用 rs-v<version> tag，Go 通道仍用 v<version>", 
 
 // ---- 兜底版本 ----
 
-test("RS_DEFAULT_VERSION 与公开镜像 rs-v0.2.4 对齐", () => {
+test("RS_DEFAULT_VERSION 与 rs 仓库真实存在的 v0.2.4 对齐", () => {
   // 兜底版本只在「API 不可达且无缓存」时生效，国内这条路径会长期存在：
   // 钉在旧版会让用户永远下载到旧二进制，所以必须跟着金丝雀版本推进。
   assert.strictEqual(RS_DEFAULT_VERSION, "0.2.4");
   assert.strictEqual(
     releaseUrl(RS_DEFAULT_VERSION, "cli-darwin-arm64", "rs"),
-    "https://github.com/jixoai/reply9842/releases/download/rs-v0.2.4/cli-darwin-arm64",
+    "https://github.com/jixoai/reply9842-rs/releases/download/v0.2.4/cli-darwin-arm64",
   );
 });
 
@@ -946,7 +946,7 @@ test("缓存未过期：直接命中，不发请求", async () => {
   }
 });
 
-test("API 成功：过滤 rs-v* 前缀，取最新非 draft（prerelease 允许）并写缓存", async () => {
+test("API 成功：只认 v* 前缀，取最新非 draft（prerelease 允许）并写缓存", async () => {
   const dir = mkTmpDir();
   const calls = [];
   try {
@@ -957,13 +957,13 @@ test("API 成功：过滤 rs-v* 前缀，取最新非 draft（prerelease 允许�
         fetchImpl: async (url, init) => {
           calls.push({ url, init });
           return apiResponse([
-            // 普通 Go release 在前：不能因为它是第一个非 draft 就被当成 rs 版本
-            { draft: false, tag_name: "v0.7.3", assets: [{ name: "cli-darwin-arm64" }] },
-            { draft: true, tag_name: "rs-v9.9.9", assets: [{ name: "cli-linux-amd64" }] },
+            // 历史镜像 tag 在前且非 draft：首字符不是 v，必须被前缀过滤掉
+            { draft: false, tag_name: "rs-v9.9.9", assets: [{ name: "cli-linux-amd64" }] },
+            { draft: true, tag_name: "v0.9.9", assets: [{ name: "cli-linux-amd64" }] },
             {
               draft: false,
               prerelease: true,
-              tag_name: "rs-v0.1.0",
+              tag_name: "v0.1.0",
               assets: [
                 { name: "cli-darwin-arm64" },
                 { name: "server-darwin-arm64" },
@@ -975,7 +975,7 @@ test("API 成功：过滤 rs-v* 前缀，取最新非 draft（prerelease 允许�
           ]);
         },
       });
-      assert.strictEqual(r.version, "0.1.0", "API tag 的 rs-v 前缀必须被剥掉");
+      assert.strictEqual(r.version, "0.1.0", "API tag 的 v 前缀必须被剥掉");
       assert.deepStrictEqual(r.assets, ["cli-darwin-arm64", "server-darwin-arm64"]);
       assert.strictEqual(r.warning, undefined, "正常路径不打印 warning");
     });
@@ -1047,7 +1047,7 @@ test("API 失败 + 无缓存 → version = 0.2.4，写 fallback 缓存，第二�
         fetchImpl: failed,
       });
       assert.strictEqual(first.version, RS_DEFAULT_VERSION);
-      // 写死字面量：兜底版本必须与公开镜像真实存在的 rs-v* tag 对齐，
+      // 写死字面量：兜底版本必须与 rs 仓库真实存在的 v* tag 对齐，
       // 只跟着常量走的话，常量被改回旧版测试依然全绿。
       assert.strictEqual(first.version, "0.2.4");
       assert.match(first.warning, /^reply9842: 无法获取 Rust 金丝雀版的最新版本（network down）/);
@@ -1085,7 +1085,7 @@ test("非法 tag_name 被拒绝 → fallback", async () => {
         now: () => NOW,
         fetchImpl: async () =>
           apiResponse([
-            { draft: false, prerelease: true, tag_name: "rs-v../etc/passwd", assets: [] },
+            { draft: false, prerelease: true, tag_name: "v../etc/passwd", assets: [] },
           ]),
       });
       assert.strictEqual(r.version, RS_DEFAULT_VERSION);
@@ -1096,7 +1096,7 @@ test("非法 tag_name 被拒绝 → fallback", async () => {
   }
 });
 
-test("只有普通 Go release（无 rs-v* tag）→ fallback，不误用 v0.7.3", async () => {
+test("历史 rs-v* 镜像 tag 不会被新前缀误判为版本 → fallback", async () => {
   const dir = mkTmpDir();
   try {
     await withEnv(undefined, async () => {
@@ -1105,12 +1105,14 @@ test("只有普通 Go release（无 rs-v* tag）→ fallback，不误用 v0.7.3"
         now: () => NOW,
         fetchImpl: async () =>
           apiResponse([
-            { draft: false, tag_name: "v0.7.3", assets: [{ name: "cli-darwin-arm64" }] },
+            // "rs-v0.2.4" 首字符是 r，不以 "v" 开头 → startsWith("v") 不匹配
+            { draft: false, tag_name: "rs-v0.2.4", assets: [{ name: "cli-darwin-arm64" }] },
+            // 同理：其它非 v 前缀的 tag 也不能被当成版本
+            { draft: false, tag_name: "nightly", assets: [{ name: "cli-darwin-arm64" }] },
           ]),
       });
       assert.strictEqual(r.version, RS_DEFAULT_VERSION);
       assert.strictEqual(r.version, "0.2.4");
-      assert.notStrictEqual(r.version, "0.7.3");
       assert.strictEqual(readCache(dir).source, "fallback");
     });
   } finally {
@@ -1222,7 +1224,7 @@ test("缓存 TTL 恰好 1 小时 → 视为过期并重新请求", async () => {
         now: () => NOW,
         fetchImpl: async () => {
           calls++;
-          return apiResponse([{ draft: false, tag_name: "rs-v0.2.4", assets: [] }]);
+          return apiResponse([{ draft: false, tag_name: "v0.2.4", assets: [] }]);
         },
       });
       assert.strictEqual(calls, 1, "恰好 1 小时的缓存必须重新请求");
@@ -1251,7 +1253,7 @@ test("缓存 version 投毒（../../x）→ 拒绝并重新解析", async () => 
         fetchImpl: async () => {
           calls++;
           return apiResponse([
-            { draft: false, tag_name: "rs-v0.3.0", assets: [{ name: "cli-darwin-arm64" }] },
+            { draft: false, tag_name: "v0.3.0", assets: [{ name: "cli-darwin-arm64" }] },
           ]);
         },
       });
@@ -1280,7 +1282,7 @@ test("缓存 checkedAt 在未来 → 视为过期并重新请求", async () => {
         now: () => NOW,
         fetchImpl: async () => {
           calls++;
-          return apiResponse([{ draft: false, tag_name: "rs-v0.4.0", assets: [] }]);
+          return apiResponse([{ draft: false, tag_name: "v0.4.0", assets: [] }]);
         },
       });
       assert.strictEqual(calls, 1);
@@ -1300,8 +1302,8 @@ test("draft 缺失（undefined）→ 跳过，不误选", async () => {
         now: () => NOW,
         fetchImpl: async () =>
           apiResponse([
-            { tag_name: "rs-v9.9.9", assets: [{ name: "cli-linux-amd64" }] },
-            { draft: false, tag_name: "rs-v0.1.0", assets: [] },
+            { tag_name: "v9.9.9", assets: [{ name: "cli-linux-amd64" }] },
+            { draft: false, tag_name: "v0.1.0", assets: [] },
           ]),
       });
       assert.strictEqual(r.version, "0.1.0");
@@ -1311,7 +1313,7 @@ test("draft 缺失（undefined）→ 跳过，不误选", async () => {
   }
 });
 
-test("非法 rs-v 版本 tag → 跳过并继续找下一条", async () => {
+test("非法 v<版本> tag → 跳过并继续找下一条", async () => {
   const dir = mkTmpDir();
   try {
     await withEnv(undefined, async () => {
@@ -1320,8 +1322,8 @@ test("非法 rs-v 版本 tag → 跳过并继续找下一条", async () => {
         now: () => NOW,
         fetchImpl: async () =>
           apiResponse([
-            { draft: false, tag_name: "rs-v../etc/passwd", assets: [] },
-            { draft: false, tag_name: "rs-v0.5.0", assets: [{ name: "cli-darwin-arm64" }] },
+            { draft: false, tag_name: "v../etc/passwd", assets: [] },
+            { draft: false, tag_name: "v0.5.0", assets: [{ name: "cli-darwin-arm64" }] },
           ]),
       });
       assert.strictEqual(r.version, "0.5.0");
@@ -1342,7 +1344,7 @@ test("rsMissingArtifact：仅描述已知 assets 里缺该文件", () => {
   assert.match(out, /Rust 金丝雀版 v0\.1\.0 没有 cli-darwin-arm64/);
   assert.match(out, /可用产物：server-darwin-arm64, cli-linux-amd64/);
   assert.match(out, /去掉 --rs/);
-  assert.match(out, /releases\/tag\/rs-v0\.1\.0/);
+  assert.match(out, /releases\/tag\/v0\.1\.0/);
   assert.doesNotMatch(out, /下载失败/, "缺产物预检不能说成下载失败");
 });
 
@@ -1362,7 +1364,7 @@ test("rsDownloadFailed：真实 cause + 手动下载 + 目标路径 + 镜像 + R
   assert.ok(out.includes(`手动下载：${url}`));
   assert.ok(out.includes(`放到：${dest}`));
   assert.match(out, /REPLY9842_MIRROR=https:\/\/gh-proxy\.com\//);
-  assert.match(out, /releases\/tag\/rs-v0\.1\.0/);
+  assert.match(out, /releases\/tag\/v0\.1\.0/);
   assert.doesNotMatch(out, /可用产物/, "assets 未知时不能假装知道可用产物");
 
   // 没有 message 时给类型，网络错误不能被说成缺产物

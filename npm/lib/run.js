@@ -34,13 +34,15 @@ const KINDS = ["cli", "gui", "server"];
 
 // ---- Rust 金丝雀通道（--rs）常量 ----
 //
-// 金丝雀二进制镜像在公开的 Go 仓库，tag 为 rs-v<version>，资产名与 Go 版相同
-// （cli-darwin-arm64 等），所以通道必须贯穿缓存路径与下载 URL，不能只换 tag。
+// Rust 金丝雀版现在直接在 rs 仓库（已公开）发布，tag 是 v<version>。
+// rs 仓库已转为 public，releases/download 可匿名下载；因此不再需要跨仓镜像。
+// 历史上的 rs-v* 镜像 release 仍保留在 Go 仓库，仅供已发布到 npm 的旧版 launcher
+// 使用（它们自带旧常量），本包不再读取。
 //
-// 为什么不用 jixoai/reply9842-rs：那个仓库是私有的，匿名访问 releases/download
-// 返回 404，npm 用户没有凭据，公开包不能从它下载。
-const RS_RELEASE_REPO = "jixoai/reply9842";
-const RS_TAG_PREFIX = "rs-v";
+// 资产名与 Go 版相同（cli-darwin-arm64 等），所以通道必须贯穿缓存路径与下载 URL，
+// 不能只换 tag。
+const RS_RELEASE_REPO = "jixoai/reply9842-rs";
+const RS_TAG_PREFIX = "v";
 // Rust GUI 以 zip 分发：macOS 内是 .app bundle，Windows 内是 .exe。
 // 只有 darwin-arm64 与 windows-amd64 有产物；zip 顶层结构由 nsh 打包决定，
 // Windows 的 exe 可能直接位于解压根，也可能在一层/两层子目录里。
@@ -52,14 +54,14 @@ const RS_GUI_EXE = "reply9842.exe";
 const RS_GUI_EXE_MAX_DEPTH = 2;
 // 只打印解析到的 GUI 路径、不真的启动：手工烟测与 CI 用
 const GUI_DRY_RUN_ENV = "REPLY9842_GUI_DRY_RUN";
-// per_page=100：默认一页 30 条，rs-v* 混在大量 Go release 里时可能翻不到；
-// 版本发现失败会静默退回默认版本，所以宁可一次拿全。
+// per_page=100：rs 仓库的 release 全是 v*，但金丝雀版本推得勤，一页 30 条容易
+// 翻不到旧版；版本发现失败会静默退回默认版本，所以宁可一次拿全。
 const RS_RELEASES_API = `https://api.github.com/repos/${RS_RELEASE_REPO}/releases?per_page=100`;
 const RS_VERSION_ENV = "REPLY9842_RS_VERSION";
 // 兜底版本：GitHub API 不可达且无本地缓存时用它。国内 api.github.com 常被墙，
-// 这条路径会长期生效，所以必须与公开镜像上真实存在的 rs-v<version> 对齐
-// （当前对应 rs 仓库 v0.2.4，镜像为公开 Go 仓库的 rs-v0.2.4），并随金丝雀版本
-// 一起往前推——钉在旧版会让用户永远跑不到新二进制。
+// 这条路径会长期生效，所以必须与 rs 仓库上真实存在的 v<version> 对齐
+// （当前对应 rs 仓库的 v0.2.4），并随金丝雀版本一起往前推——钉在旧版会让用户
+// 永远跑不到新二进制。
 const RS_DEFAULT_VERSION = "0.2.4";
 const RS_CACHE_TTL_MS = 60 * 60 * 1000;
 // API 超时必须覆盖响应体：只计时响应头的话，body 卡住会让 --rs 无限等待
@@ -195,11 +197,11 @@ function binaryVersion() {
 // ---- 下载 ----
 
 function repoForChannel(channel) {
-  // rs 二进制镜像在公开 Go 仓库；rs 仓库私有，匿名下载 404
+  // rs 通道直接读公开的 rs 仓库；Go 通道读本仓库（公开 Go 仓库）
   return channel === "rs" ? RS_RELEASE_REPO : REPO;
 }
 
-/** release tag 段：rs 通道是 rs-v<version>，Go 通道是 v<version>。 */
+/** release tag 段：rs 通道是 v<version>（在 rs 仓库），Go 通道也是 v<version>（在本仓库）。 */
 function releaseTag(version, channel = "go") {
   return channel === "rs" ? `${RS_TAG_PREFIX}${version}` : `v${version}`;
 }
@@ -276,7 +278,8 @@ function rsLatestPath(root = cacheRoot()) {
   return path.join(root, "rs", "latest.json");
 }
 
-/** 接受 0.1.0 / v0.1.0 / rs-v0.1.0，统一成裸版本号（环境变量与缓存用）。 */
+/** 接受 0.1.0 / v0.1.0 / rs-v0.1.0，统一成裸版本号（环境变量与缓存用）。
+ *  仍容忍 rs-v 写法：用户可能沿用手写脚本或旧缓存里的值。 */
 function normalizeRsVersion(value) {
   return String(value == null ? "" : value).trim().replace(/^(?:rs-v|v)/, "");
 }
@@ -341,9 +344,13 @@ function errorReason(cause) {
  * 解析 Rust 金丝雀版版本号。
  *
  * 优先级：REPLY9842_RS_VERSION > rs/latest.json（1 小时 TTL）> GitHub Releases
- * 列表 > RS_DEFAULT_VERSION。版本来自公开 Go 仓库里 rs-v* 前缀的 release；
+ * 列表 > RS_DEFAULT_VERSION。版本来自公开 rs 仓库里 v* 前缀的 release；
  * 必须用列表接口而不是 /releases/latest：后者不返回 prerelease，而金丝雀版
  * 恰恰全是 prerelease。
+ *
+ * 前缀为 "v" 时该仓库的所有 release 都会匹配：rs 仓库只发布 Rust 版，不存在
+ * Go release 混淆；历史镜像 tag（rs-v*）在 Go 仓库，且不以 "v" 开头（"rs-v0.2.4"
+ * 的首字符是 r），会被 startsWith 自然过滤掉。
  *
  * fetchImpl / now / cacheRoot 可注入，测试零网络。
  *
@@ -387,8 +394,9 @@ async function resolveRsVersion({
     }
 
     // 响应是不可信数据：只读 tag_name 与 assets[].name，其余字段一概不碰。
-    // GitHub 列表按发布时间倒序，第一个匹配 rs-v* 的非 draft 条目即最新；
-    // 普通 Go release（如 v0.7.3）不匹配前缀，绝不能被当成 rs 版本。
+    // GitHub 列表按发布时间倒序，第一个匹配 v* 的非 draft 条目即最新。
+    // rs 仓库不发布 Go release，没有前缀混淆；被后端意外挪进 rs 的历史
+    // rs-v* 镜像 tag 也不以 "v" 开头，会被 startsWith 过滤掉。
     const releases = await res.json();
     if (!Array.isArray(releases)) throw new Error("响应不是 release 列表");
     const release = releases.find((r) => {
@@ -868,7 +876,7 @@ function usage(kind, channel = "go") {
     "中断后再次运行会从断点续传（.part 落盘）。",
     "",
     "Rust 金丝雀通道（--rs）:",
-    `  仓库: https://github.com/${RS_RELEASE_REPO}（tag 前缀 ${RS_TAG_PREFIX}）`,
+    `  仓库: https://github.com/${RS_RELEASE_REPO}（公开仓库，tag 为 ${RS_TAG_PREFIX}<版本>）`,
     `  版本来源: ${RS_VERSION_ENV} > 本地缓存（1 小时）> GitHub Releases 列表 > ${RS_DEFAULT_VERSION}`,
     `  缓存路径: ${path.join(cacheRoot(), "rs", "<版本>")}`,
     "  注意: 金丝雀版允许破坏性变更；GUI 产物目前只有 darwin-arm64 / windows-amd64",
