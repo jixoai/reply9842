@@ -59,6 +59,10 @@ on:
         description: "npm dist-tag（next / latest / ...）"
         type: string
         default: "next"
+      npm_untag:
+        description: "要删除的 npm dist-tag（仅手动；需 npm CLI 12+ 的 OIDC dist-tag 支持）"
+        type: string
+        required: false
       binary_version:
         description: "Go 二进制版本（缺省时删除 package.json 的 binaryVersion，跟随包版本；prerelease 发布必填，留空会被拒绝）"
         type: string
@@ -74,6 +78,8 @@ permissions:
 jobs:
   release:
     name: Build and publish
+    # 仅删 npm dist-tag 的手动触发（npm_untag 非空）不需要重新构建/测试
+    if: inputs.npm_untag == ''
     runs-on: ${{ fromJSON(inputs.runner_labels || '["ubuntu-latest"]') }}
     timeout-minutes: 30
 
@@ -512,6 +518,36 @@ jobs:
         run: |
           rm -f ~/.npmrc .npmrc 2>/dev/null || true
           npm publish --provenance --access public --tag "$NPM_DIST_TAG" --loglevel verbose
+
+  # ── npm 删 dist-tag（手动 workflow_dispatch）─────────────────────────────
+  # npm 12+ 的 dist-tag 命令已支持 OIDC（lib/commands/dist-tag.js 调 oidc()），
+  # 因此可以用与 publish 同一个 Trusted Publisher 绑定（同一 workflow 文件 +
+  # environment: npm-publish）删除历史 tag，无需本地 npm 凭据。
+  npm-untag:
+    name: Remove npm dist-tag
+    if: github.event_name == 'workflow_dispatch' && inputs.npm_untag != ''
+    environment: npm-publish
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write               # OIDC 必需
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Upgrade npm (dist-tag OIDC 支持)
+        run: npm install -g npm@latest
+
+      - name: Remove dist-tag
+        env:
+          NPM_UNTAG: ${{ inputs.npm_untag }}
+        run: |
+          rm -f ~/.npmrc .npmrc 2>/dev/null || true
+          echo "npm: $(npm --version)"
+          echo "removing dist-tag $NPM_UNTAG from reply9842"
+          npm dist-tag rm reply9842 "$NPM_UNTAG" --loglevel verbose
 
   # ── Docker 镜像（服务端一键部署）─────────────────────────────────────────
   #
