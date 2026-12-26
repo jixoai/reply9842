@@ -22,7 +22,7 @@
 
 ## 安装
 
-### npm
+### npm（默认是 Rust 版）
 
 ```bash
 # 直接用，不安装
@@ -32,9 +32,21 @@ npx reply9842 --help
 npm i -g reply9842
 ```
 
+从 `reply9842@latest` 开始，默认提供 **Rust 实现**（`jixoai/reply9842-rs`，wire v3，
+与 Go 版 `/1`、`/2` 无 ALPN 重叠）。继续使用旧 Go 实现可装 `@go` tag，或临时加 `--go`：
+
+```bash
+npm i -g reply9842@go                  # Go 实现（@go tag）
+npx reply9842 --go --help              # 或由默认包临时切到 Go 通道
+REPLY9842_CHANNEL=go npx reply9842     # 或环境变量
+```
+
 首次运行会从 GitHub Release 下载当前平台的二进制（8–17MB）并缓存到本地，之后不再重复下载。
 中断（Ctrl-C、断网、超时）后再次运行会从 `.part` 断点续传，并在落盘前校验字节数与
 `SHA256SUMS.txt`——不会出现「半截二进制跑出 SEGV」的情况。
+
+Rust 通道（默认）版本解析：`REPLY9842_RS_VERSION` > 本地缓存（1 小时）> GitHub Releases
+列表 > 内置兜底版本（当前 `0.2.5`）。Go 通道版本由包里的 `binaryVersion` 锚定。
 
 #### 下载镜像（加速前缀）
 
@@ -60,7 +72,7 @@ REPLY9842_MIRROR=direct npx reply9842
 - 不合法的前缀（非 http/https）会直接报错，不会被静默忽略
 - 实际生效的顺序会打印在 `--help` 里
 
-### go install（需要 Go 1.27.3+）
+### go install（Go 实现，需要 Go 1.27.3+）
 
 ```bash
 go install github.com/jixoai/reply9842/cmd/cli@latest

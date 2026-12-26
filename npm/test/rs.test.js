@@ -1,4 +1,4 @@
-// Rust 金丝雀通道（--rs）测试：全部注入 fetchImpl / now / 临时 cacheRoot，零网络。
+// Rust 通道（默认）与 Go 通道（--go）测试：全部注入 fetchImpl / now / 临时 cacheRoot，零网络。
 
 "use strict";
 
@@ -12,6 +12,7 @@ const { EventEmitter } = require("node:events");
 const { spawnSync } = require("node:child_process");
 
 const {
+  CHANNEL_ENV,
   GUI_DRY_RUN_ENV,
   RS_DEFAULT_VERSION,
   RS_GUI_ASSET,
@@ -176,17 +177,44 @@ test("--rs 在第一位：剥离后 kind/args 不变", () => {
   });
 });
 
-test("没有 --rs：Go 通道解析与以前完全一致", () => {
+test("无通道 flag：默认走 Rust 通道", () => {
   assert.deepStrictEqual(parseArgs(["cli", "-h"]), {
     kind: "cli",
     args: ["-h"],
-    channel: "go",
+    channel: "rs",
   });
   assert.deepStrictEqual(parseArgs(["server", "x"]), {
     kind: "server",
     args: ["x"],
+    channel: "rs",
+  });
+});
+
+test("--go 在第一位：切到 Go 通道并剥离 flag", () => {
+  assert.deepStrictEqual(parseArgs(["--go", "server", "-listen", "x"]), {
+    kind: "server",
+    args: ["-listen", "x"],
     channel: "go",
   });
+  assert.deepStrictEqual(parseArgs(["--go", "cli", "--cert", "c.pem"]), {
+    kind: "cli",
+    args: ["--cert", "c.pem"],
+    channel: "go",
+  });
+  assert.deepStrictEqual(parseArgs(["--go"], "reply9842", { platform: "darwin", arch: "arm64" }), {
+    kind: "gui",
+    args: [],
+    channel: "go",
+  });
+});
+
+test("--go 位置不对 / 重复 / = 形式 → 报错，不转发给二进制", () => {
+  const late = parseArgs(["cli", "--go"]);
+  assert.match(late.error, /第一个参数/);
+  assert.strictEqual(late.channel, undefined);
+  assert.match(parseArgs(["--go", "--go", "cli"]).error, /第一个参数/);
+  assert.match(parseArgs(["--go", "--rs", "cli"]).error, /第一个参数/);
+  assert.match(parseArgs(["--go=cli"]).error, /= 形式/);
 });
 
 test("--rs 出现在后面 → 报错，不盲目转发给底层二进制", () => {
@@ -230,8 +258,8 @@ test("--rs gui / reply9842-gui --rs → 走 rs GUI 通道", () => {
 test("--rs gui 的多余参数 → 报错（Rust GUI 没有 CLI 参数）", () => {
   for (const argv of [["--rs", "gui", "--foo"], ["--rs", "gui", "-server", "x"], ["--rs", "--cert", "c.pem"]]) {
     const r = parseArgs(argv);
-    assert.match(r.error, /rs GUI 不接受参数/);
-    assert.match(r.error, /reply9842 --rs gui/);
+    assert.match(r.error, /Rust GUI 不接受参数/);
+    assert.match(r.error, /reply9842 gui/);
     assert.strictEqual(r.channel, undefined);
   }
 });
@@ -253,19 +281,29 @@ test("默认 kind：go/darwin→gui，go/linux→cli，rs/darwin 与 rs/win32→
   assert.deepStrictEqual(parseArgs([], "reply9842", opts("darwin", "arm64")), {
     kind: "gui",
     args: [],
-    channel: "go",
+    channel: "rs",
   });
   assert.deepStrictEqual(parseArgs([], "reply9842", opts("linux", "x64")), {
+    kind: "cli",
+    args: [],
+    channel: "rs",
+  });
+  assert.deepStrictEqual(parseArgs(["--go"], "reply9842", opts("darwin", "arm64")), {
+    kind: "gui",
+    args: [],
+    channel: "go",
+  });
+  assert.deepStrictEqual(parseArgs(["--go"], "reply9842", opts("win32", "x64")), {
+    kind: "gui",
+    args: [],
+    channel: "go",
+  });
+  assert.deepStrictEqual(parseArgs(["--go"], "reply9842", opts("linux", "x64")), {
     kind: "cli",
     args: [],
     channel: "go",
   });
   assert.deepStrictEqual(parseArgs(["--rs"], "reply9842", opts("darwin", "arm64")), {
-    kind: "gui",
-    args: [],
-    channel: "rs",
-  });
-  assert.deepStrictEqual(parseArgs(["--rs"], "reply9842", opts("win32", "x64")), {
     kind: "gui",
     args: [],
     channel: "rs",
@@ -277,14 +315,49 @@ test("默认 kind：go/darwin→gui，go/linux→cli，rs/darwin 与 rs/win32→
   });
 });
 
+test("REPLY9842_CHANNEL 环境变量：未设置默认 rs，go 切 Go，flag 优先于环境变量，非法值报错", async () => {
+  const old = process.env[CHANNEL_ENV];
+  try {
+    const withChannel = (value, fn) => {
+      if (value === undefined) delete process.env[CHANNEL_ENV];
+      else process.env[CHANNEL_ENV] = value;
+      return fn();
+    };
+    withChannel(undefined, () => {
+      assert.deepStrictEqual(parseArgs(["cli"]), { kind: "cli", args: [], channel: "rs" });
+    });
+    withChannel("go", () => {
+      assert.deepStrictEqual(parseArgs(["cli"]), { kind: "cli", args: [], channel: "go" });
+      assert.deepStrictEqual(parseArgs(["--rs", "cli"]), { kind: "cli", args: [], channel: "rs" });
+    });
+    withChannel("rs", () => {
+      assert.deepStrictEqual(parseArgs(["cli"]), { kind: "cli", args: [], channel: "rs" });
+    });
+    withChannel("rust", () => {
+      assert.deepStrictEqual(parseArgs(["cli"]), { kind: "cli", args: [], channel: "rs" });
+    });
+    withChannel("bogus", () => {
+      const r = parseArgs(["cli"]);
+      assert.match(r.error, /REPLY9842_CHANNEL/);
+      assert.match(r.error, /bogus/);
+    });
+    withChannel("go", () => {
+      assert.match(parseArgs(["--go=cli"]).error, /= 形式/);
+    });
+  } finally {
+    if (old === undefined) delete process.env[CHANNEL_ENV];
+    else process.env[CHANNEL_ENV] = old;
+  }
+});
+
 test("显式 cli/server/gui 覆盖默认 kind", () => {
   const darwin = { platform: "darwin", arch: "arm64" };
   assert.deepStrictEqual(parseArgs(["cli", "-server", "x"], "reply9842", darwin), {
     kind: "cli",
     args: ["-server", "x"],
-    channel: "go",
+    channel: "rs",
   });
-  assert.deepStrictEqual(parseArgs(["server"], "reply9842", darwin), {
+  assert.deepStrictEqual(parseArgs(["--go", "server"], "reply9842", darwin), {
     kind: "server",
     args: [],
     channel: "go",
@@ -292,7 +365,7 @@ test("显式 cli/server/gui 覆盖默认 kind", () => {
   assert.deepStrictEqual(parseArgs(["gui"], "reply9842", darwin), {
     kind: "gui",
     args: [],
-    channel: "go",
+    channel: "rs",
   });
   assert.deepStrictEqual(parseArgs(["--rs", "cli", "-h"], "reply9842", darwin), {
     kind: "cli",
@@ -304,9 +377,9 @@ test("显式 cli/server/gui 覆盖默认 kind", () => {
 // ---- 缓存隔离 ----
 
 test("rs 缓存路径含 /rs/，Go 路径保持原样", (t) => {
-  const name = artifactName("cli");
+  const name = artifactName("cli", "go");
   if (!name) return t.skip("当前平台没有 cli 产物");
-  const go = binaryPath("cli", "1.2.3");
+  const go = binaryPath("cli", "1.2.3", "go");
   const rs = binaryPath("cli", "0.1.0", "rs");
   assert.strictEqual(go, path.join(cacheRoot(), "1.2.3", name));
   assert.strictEqual(rs, path.join(cacheRoot(), "rs", "0.1.0", name));
@@ -429,7 +502,7 @@ test("ensureRsGui：已知 assets 不含 gui zip → 报缺产物，不下载", 
           throw new Error("不应联网");
         },
       }),
-      /Rust 金丝雀版 v0\.2\.4 没有 gui-darwin-arm64\.zip/,
+      /Rust 版 v0\.2\.4 没有 gui-darwin-arm64\.zip/,
     );
     assert.strictEqual(fetched, 0);
   } finally {
@@ -802,7 +875,7 @@ test(
       });
       assert.strictEqual(r.status, 0, r.stderr);
       assert.match(r.stderr, /下载并打开 GUI（darwin-arm64 为 \.app；windows-amd64 为 \.exe）/);
-      assert.match(r.stderr, /reply9842 --rs\s+# darwin-arm64 \/ windows-amd64：打开 GUI；其它平台：CLI/);
+      assert.match(r.stderr, /reply9842 gui\s+# 下载并打开 GUI（darwin-arm64 为 \.app；windows-amd64 为 \.exe）/);
     } finally {
       rmDir(dir);
     }
@@ -810,7 +883,7 @@ test(
 );
 
 test(
-  "CLI 集成：无参默认启动 GUI（darwin 上不再默认 CLI）",
+  "CLI 集成：--go 无参启动 Go GUI（darwin 上不再默认 CLI）",
   { skip: process.platform !== "darwin" || !["x64", "arm64"].includes(process.arch) },
   () => {
     const dir = mkTmpDir();
@@ -822,12 +895,16 @@ test(
       fs.writeFileSync(binPath, "#!/bin/sh\necho GUI_OK\n");
       fs.chmodSync(binPath, 0o755);
 
-      const r = spawnSync(process.execPath, [path.join(__dirname, "..", "bin", "reply9842.js")], {
-        encoding: "utf8",
-        env: { ...process.env, XDG_CACHE_HOME: dir },
-      });
+      const r = spawnSync(
+        process.execPath,
+        [path.join(__dirname, "..", "bin", "reply9842.js"), "--go"],
+        {
+          encoding: "utf8",
+          env: { ...process.env, XDG_CACHE_HOME: dir, [CHANNEL_ENV]: undefined },
+        },
+      );
       assert.strictEqual(r.status, 0, r.stderr);
-      assert.match(r.stdout, /GUI_OK/, "无参必须执行 GUI，而不是 CLI");
+      assert.match(r.stdout, /GUI_OK/, "--go 无参必须执行 Go GUI，而不是 CLI");
     } finally {
       rmDir(dir);
     }
@@ -851,20 +928,24 @@ test("rs 下载/校验 URL 直连 rs 仓库的 v<version> tag，Go 通道仍用�
     "https://github.com/jixoai/reply9842-rs/releases/download/v0.1.0/SHA256SUMS.txt",
   );
   assert.strictEqual(
-    releaseUrl("0.7.3", "cli-darwin-arm64"),
+    releaseUrl("0.7.3", "cli-darwin-arm64", "go"),
     "https://github.com/jixoai/reply9842/releases/download/v0.7.3/cli-darwin-arm64",
+  );
+  assert.strictEqual(
+    checksumsUrl("0.7.3", "go"),
+    "https://github.com/jixoai/reply9842/releases/download/v0.7.3/SHA256SUMS.txt",
   );
 });
 
 // ---- 兜底版本 ----
 
-test("RS_DEFAULT_VERSION 与 rs 仓库真实存在的 v0.2.4 对齐", () => {
+test("RS_DEFAULT_VERSION 与 rs 仓库真实存在的 v0.2.5 对齐", () => {
   // 兜底版本只在「API 不可达且无缓存」时生效，国内这条路径会长期存在：
   // 钉在旧版会让用户永远下载到旧二进制，所以必须跟着金丝雀版本推进。
-  assert.strictEqual(RS_DEFAULT_VERSION, "0.2.4");
+  assert.strictEqual(RS_DEFAULT_VERSION, "0.2.5");
   assert.strictEqual(
     releaseUrl(RS_DEFAULT_VERSION, "cli-darwin-arm64", "rs"),
-    "https://github.com/jixoai/reply9842-rs/releases/download/v0.2.4/cli-darwin-arm64",
+    "https://github.com/jixoai/reply9842-rs/releases/download/v0.2.5/cli-darwin-arm64",
   );
 });
 
@@ -1031,7 +1112,7 @@ test("API 失败 + 过期缓存：继续用旧值并给出 warning，checkedAt �
   }
 });
 
-test("API 失败 + 无缓存 → version = 0.2.4，写 fallback 缓存，第二次不再等网络", async () => {
+test("API 失败 + 无缓存 → version = 0.2.5，写 fallback 缓存，第二次不再等网络", async () => {
   const dir = mkTmpDir();
   try {
     await withEnv(undefined, async () => {
@@ -1049,16 +1130,16 @@ test("API 失败 + 无缓存 → version = 0.2.4，写 fallback 缓存，第二�
       assert.strictEqual(first.version, RS_DEFAULT_VERSION);
       // 写死字面量：兜底版本必须与 rs 仓库真实存在的 v* tag 对齐，
       // 只跟着常量走的话，常量被改回旧版测试依然全绿。
-      assert.strictEqual(first.version, "0.2.4");
-      assert.match(first.warning, /^reply9842: 无法获取 Rust 金丝雀版的最新版本（network down）/);
+      assert.strictEqual(first.version, "0.2.5");
+      assert.match(first.warning, /^reply9842: 无法获取 Rust 版的最新版本（network down）/);
       assert.match(first.warning, new RegExp(`默认 v${RS_DEFAULT_VERSION.replace(/\./g, "\\.")}`));
-      assert.match(first.warning, /默认 v0\.2\.4/);
+      assert.match(first.warning, /默认 v0\.2\.5/);
       assert.match(first.warning, /REPLY9842_RS_VERSION 指定/);
       assert.strictEqual(calls, 1);
 
       const cached = readCache(dir);
       assert.strictEqual(cached.version, RS_DEFAULT_VERSION);
-      assert.strictEqual(cached.version, "0.2.4");
+      assert.strictEqual(cached.version, "0.2.5");
       assert.strictEqual(cached.source, "fallback");
 
       // 缓存新鲜期内直接命中，不重新等 2 秒超时
@@ -1112,7 +1193,7 @@ test("历史 rs-v* 镜像 tag 不会被新前缀误判为版本 → fallback", a
           ]),
       });
       assert.strictEqual(r.version, RS_DEFAULT_VERSION);
-      assert.strictEqual(r.version, "0.2.4");
+      assert.strictEqual(r.version, "0.2.5");
       assert.strictEqual(readCache(dir).source, "fallback");
     });
   } finally {
@@ -1139,7 +1220,7 @@ test("API 403/500 → fallback 且不抛，warning 说明原因", async () => {
           }),
         });
         assert.strictEqual(r.version, RS_DEFAULT_VERSION);
-        assert.strictEqual(r.version, "0.2.4");
+        assert.strictEqual(r.version, "0.2.5");
         assert.ok(r.warning, "降级必须有可见 warning");
         assert.match(r.warning, new RegExp(`HTTP ${status}`));
         assert.match(r.warning, /REPLY9842_RS_VERSION/);
@@ -1169,7 +1250,7 @@ test("API 返回非数组或非法 JSON → fallback，不抛", async () => {
       await withEnv(undefined, async () => {
         const r = await resolveRsVersion({ cacheRoot: dir, now: () => NOW, fetchImpl: impl });
         assert.strictEqual(r.version, RS_DEFAULT_VERSION);
-        assert.match(r.warning, /无法获取 Rust 金丝雀版的最新版本/);
+        assert.match(r.warning, /无法获取 Rust 版的最新版本/);
       });
       assert.strictEqual(readCache(dir).source, "fallback");
     } finally {
@@ -1341,9 +1422,9 @@ test("rsMissingArtifact：仅描述已知 assets 里缺该文件", () => {
     "server-darwin-arm64",
     "cli-linux-amd64",
   ]);
-  assert.match(out, /Rust 金丝雀版 v0\.1\.0 没有 cli-darwin-arm64/);
+  assert.match(out, /Rust 版 v0\.1\.0 没有 cli-darwin-arm64/);
   assert.match(out, /可用产物：server-darwin-arm64, cli-linux-amd64/);
-  assert.match(out, /去掉 --rs/);
+  assert.match(out, /加 --go/);
   assert.match(out, /releases\/tag\/v0\.1\.0/);
   assert.doesNotMatch(out, /下载失败/, "缺产物预检不能说成下载失败");
 });
