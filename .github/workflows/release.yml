@@ -9,10 +9,8 @@ name: Release
 # 15 分钟免费额度。本项目的 Go 交叉编译不需要各平台 runner（CGO_ENABLED=0，
 # 纯 Go），所以合成一个 job 反而快且省。
 #
-# runner 选择：runs-on 用**特征标签**（如 [self-hosted, macOS]）表达需求，由
-# GitHub 自动分配，不绑定任何具体机器。发布构建是跨平台交叉编译，缺省跑在
-# GitHub-hosted ubuntu-latest（始终可用）；想用自建 runner 的常驻模块/构建
-# 缓存时，在 workflow_dispatch 里传 runner_labels（例如 ["self-hosted","macOS"]）。
+# runner：仓库是 public，统一跑 GitHub-hosted ubuntu-latest（标准 runner 免费，
+# 无需自建机器；发布构建是纯 Go 跨平台交叉编译，CGO_ENABLED=0）。
 #
 # ── 为什么是「单 job 内并发」而不是「多 job 并行」（2026-11-13 定稿） ──────
 # 单 job 串行 for 循环的问题是只吃一个核：本机 8 核实测 16 个产物串行
@@ -67,10 +65,6 @@ on:
         description: "Go 二进制版本（缺省时删除 package.json 的 binaryVersion，跟随包版本；prerelease 发布必填，留空会被拒绝）"
         type: string
         required: false
-      runner_labels:
-        description: '主构建 job 的 runner 标签（JSON 数组，例如 ["self-hosted","macOS"]；缺省 ["ubuntu-latest"]；仅 Unix-like 标签）'
-        type: string
-        default: '["ubuntu-latest"]'
 
 permissions:
   contents: write
@@ -80,7 +74,7 @@ jobs:
     name: Build and publish
     # 仅删 npm dist-tag 的手动触发（npm_untag 非空）不需要重新构建/测试
     if: ${{ !inputs.npm_untag }}
-    runs-on: ${{ fromJSON(inputs.runner_labels || '["ubuntu-latest"]') }}
+    runs-on: ubuntu-latest
     timeout-minutes: 30
 
     steps:
@@ -91,7 +85,7 @@ jobs:
         uses: actions/setup-go@v5
         with:
           go-version: "1.27.x"
-          # self-hosted 上用本地缓存目录，避免每次从 GitHub 拉 Go 工具链
+          # github-hosted 上启用 Go 模块/构建缓存
           cache: true
 
       - name: Verify toolchain
@@ -134,7 +128,7 @@ jobs:
           #   getconf      → macOS 自带，返回逻辑核数（macOS runner 走这条）
           #   sysctl       → macOS 兜底
           # 注意 macOS 默认**没有 nproc**（2026-11-13 本机实测确认），只写 nproc
-          # 会让 self-hosted 一路掉到 fallback，等于没并发。
+          # 会让探测一路掉到 fallback，等于没并发。
           cores=""
           if command -v nproc >/dev/null 2>&1; then
             cores="$(nproc 2>/dev/null || true)"
