@@ -63,9 +63,9 @@ const RS_VERSION_ENV = "REPLY9842_RS_VERSION";
 const CHANNEL_ENV = "REPLY9842_CHANNEL";
 // 兜底版本：GitHub API 不可达且无本地缓存时用它。国内 api.github.com 常被墙，
 // 这条路径会长期生效，所以必须与 rs 仓库上真实存在的 v<version> 对齐
-// （当前对应 rs 仓库的 v0.2.5），并随版本一起往前推——钉在旧版会让用户
+// （当前对应 rs 仓库的 v0.2.4），并随版本一起往前推——钉在旧版会让用户
 // 永远跑不到新二进制。
-const RS_DEFAULT_VERSION = "0.2.5";
+const RS_DEFAULT_VERSION = "0.2.4";
 const RS_CACHE_TTL_MS = 60 * 60 * 1000;
 // API 超时必须覆盖响应体：只计时响应头的话，body 卡住会让默认通道无限等待
 const RS_API_TIMEOUT_MS = 2000;

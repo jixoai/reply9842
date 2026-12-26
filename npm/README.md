@@ -46,7 +46,7 @@ REPLY9842_CHANNEL=go npx reply9842     # 或环境变量
 `SHA256SUMS.txt`——不会出现「半截二进制跑出 SEGV」的情况。
 
 Rust 通道（默认）版本解析：`REPLY9842_RS_VERSION` > 本地缓存（1 小时）> GitHub Releases
-列表 > 内置兜底版本（当前 `0.2.5`）。Go 通道版本由包里的 `binaryVersion` 锚定。
+列表 > 内置兜底版本（当前 `0.2.4`）。Go 通道版本由包里的 `binaryVersion` 锚定。
 
 #### 下载镜像（加速前缀）
 
