@@ -939,13 +939,13 @@ test("rs 下载/校验 URL 直连 rs 仓库的 v<version> tag，Go 通道仍用�
 
 // ---- 兜底版本 ----
 
-test("RS_DEFAULT_VERSION 与 rs 仓库真实存在的 v0.2.4 对齐", () => {
+test("RS_DEFAULT_VERSION 与 rs 仓库真实存在的 v0.2.5 对齐", () => {
   // 兜底版本只在「API 不可达且无缓存」时生效，国内这条路径会长期存在：
   // 钉在旧版会让用户永远下载到旧二进制，所以必须跟着金丝雀版本推进。
-  assert.strictEqual(RS_DEFAULT_VERSION, "0.2.4");
+  assert.strictEqual(RS_DEFAULT_VERSION, "0.2.5");
   assert.strictEqual(
     releaseUrl(RS_DEFAULT_VERSION, "cli-darwin-arm64", "rs"),
-    "https://github.com/jixoai/reply9842-rs/releases/download/v0.2.4/cli-darwin-arm64",
+    "https://github.com/jixoai/reply9842-rs/releases/download/v0.2.5/cli-darwin-arm64",
   );
 });
 
@@ -1112,7 +1112,7 @@ test("API 失败 + 过期缓存：继续用旧值并给出 warning，checkedAt �
   }
 });
 
-test("API 失败 + 无缓存 → version = 0.2.4，写 fallback 缓存，第二次不再等网络", async () => {
+test("API 失败 + 无缓存 → version = 0.2.5，写 fallback 缓存，第二次不再等网络", async () => {
   const dir = mkTmpDir();
   try {
     await withEnv(undefined, async () => {
@@ -1130,16 +1130,16 @@ test("API 失败 + 无缓存 → version = 0.2.4，写 fallback 缓存，第二�
       assert.strictEqual(first.version, RS_DEFAULT_VERSION);
       // 写死字面量：兜底版本必须与 rs 仓库真实存在的 v* tag 对齐，
       // 只跟着常量走的话，常量被改回旧版测试依然全绿。
-      assert.strictEqual(first.version, "0.2.4");
+      assert.strictEqual(first.version, "0.2.5");
       assert.match(first.warning, /^reply9842: 无法获取 Rust 版的最新版本（network down）/);
       assert.match(first.warning, new RegExp(`默认 v${RS_DEFAULT_VERSION.replace(/\./g, "\\.")}`));
-      assert.match(first.warning, /默认 v0\.2\.4/);
+      assert.match(first.warning, /默认 v0\.2\.5/);
       assert.match(first.warning, /REPLY9842_RS_VERSION 指定/);
       assert.strictEqual(calls, 1);
 
       const cached = readCache(dir);
       assert.strictEqual(cached.version, RS_DEFAULT_VERSION);
-      assert.strictEqual(cached.version, "0.2.4");
+      assert.strictEqual(cached.version, "0.2.5");
       assert.strictEqual(cached.source, "fallback");
 
       // 缓存新鲜期内直接命中，不重新等 2 秒超时
@@ -1193,7 +1193,7 @@ test("历史 rs-v* 镜像 tag 不会被新前缀误判为版本 → fallback", a
           ]),
       });
       assert.strictEqual(r.version, RS_DEFAULT_VERSION);
-      assert.strictEqual(r.version, "0.2.4");
+      assert.strictEqual(r.version, "0.2.5");
       assert.strictEqual(readCache(dir).source, "fallback");
     });
   } finally {
@@ -1220,7 +1220,7 @@ test("API 403/500 → fallback 且不抛，warning 说明原因", async () => {
           }),
         });
         assert.strictEqual(r.version, RS_DEFAULT_VERSION);
-        assert.strictEqual(r.version, "0.2.4");
+        assert.strictEqual(r.version, "0.2.5");
         assert.ok(r.warning, "降级必须有可见 warning");
         assert.match(r.warning, new RegExp(`HTTP ${status}`));
         assert.match(r.warning, /REPLY9842_RS_VERSION/);
