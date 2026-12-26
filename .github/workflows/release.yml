@@ -79,7 +79,7 @@ jobs:
   release:
     name: Build and publish
     # 仅删 npm dist-tag 的手动触发（npm_untag 非空）不需要重新构建/测试
-    if: inputs.npm_untag == ''
+    if: ${{ !inputs.npm_untag }}
     runs-on: ${{ fromJSON(inputs.runner_labels || '["ubuntu-latest"]') }}
     timeout-minutes: 30
 
