@@ -45,8 +45,24 @@ REPLY9842_CHANNEL=go npx reply9842     # 或环境变量
 中断（Ctrl-C、断网、超时）后再次运行会从 `.part` 断点续传，并在落盘前校验字节数与
 `SHA256SUMS.txt`——不会出现「半截二进制跑出 SEGV」的情况。
 
-Rust 通道（默认）版本解析：`REPLY9842_RS_VERSION` > 本地缓存（1 小时）> GitHub Releases
-列表 > 内置兜底版本（当前 `0.2.5`）。Go 通道版本由包里的 `binaryVersion` 锚定。
+Rust 通道（默认）版本解析：`REPLY9842_RS_VERSION` > 本地缓存（1 小时）> 版本发现回退链 >
+内置兜底版本（当前 `0.2.5`）。Go 通道版本由包里的 `binaryVersion` 锚定。
+
+版本发现回退链（按顺序，任一成功即止）：
+
+1. 本机 GitHub CLI `gh`（已安装且可用时优先；`gh api repos/jixoai/reply9842-rs/releases?per_page=100`，
+   由 `gh` 自己处理认证，不打印凭据）
+2. 直连 GitHub Releases API（`api.github.com`，只认非 draft 的 `v*` tag，prerelease 允许）
+3. 通过镜像前缀访问 GitHub Releases API（`REPLY9842_MIRROR` 与下载共用同一套顺序）
+4. `/releases/latest` 的 302 重定向 `Location` 里的 `/releases/tag/vX.Y.Z`（直连 + 镜像；
+   rs 仓库全是 prerelease，该地址通常会 302 到 `/releases`）
+5. Atom feed `releases.atom`（直连 + 镜像；取第一个合法的 `releases/tag/v*` 链接）
+
+只通过重定向或 Atom 发现版本时拿不到 Release 资产列表（`assets` 未知），不会做「缺少产物」预检。
+缓存版本落后于内置兜底版本（例如旧缓存 `0.2.4`）时会被视为过期并立即重新发现；全部发现路径
+失败时，缓存只按 **5 分钟** 的失败 TTL 保鲜（避免下次启动再次白等整条发现链，同时不会把旧缓存
+伪造成 1 小时的「新鲜」结果），且不会启动低于内置兜底版本的旧二进制——无可用缓存时直接回退到
+内置兜底 `0.2.5` 并打印 warning。
 
 #### 下载镜像（加速前缀）
 

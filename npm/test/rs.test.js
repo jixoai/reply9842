@@ -15,11 +15,15 @@ const {
   CHANNEL_ENV,
   GUI_DRY_RUN_ENV,
   RS_DEFAULT_VERSION,
+  RS_FAILURE_TTL_MS,
+  RS_GH_ARGS,
   RS_GUI_ASSET,
   RS_GUI_ASSET_WINDOWS,
   RS_GUI_EXE,
   RS_RELEASE_REPO,
   RS_RELEASES_API,
+  RS_RELEASES_ATOM,
+  RS_RELEASES_LATEST,
   RS_TAG_PREFIX,
   RS_VERSION_ENV,
   artifactName,
@@ -159,6 +163,38 @@ function apiResponse(releases) {
     status: 200,
     json: async () => releases,
   };
+}
+
+/** 假的 gh 调用：模拟未安装 / 退出非零，保证测试不碰本机 gh。 */
+function noGh() {
+  return { status: 1, stdout: "", stderr: "gh: command not found" };
+}
+
+/** 假的 gh 调用：模拟可执行文件不存在（spawnSync 的 error 形态）。 */
+function missingGh() {
+  return { error: Object.assign(new Error("spawn gh ENOENT"), { code: "ENOENT" }), stdout: "", stderr: "" };
+}
+
+function ghOk(releases) {
+  return () => ({ status: 0, stdout: JSON.stringify(releases), stderr: "" });
+}
+
+function atomFeed(entries) {
+  return (
+    '<?xml version="1.0" encoding="UTF-8"?>\n' +
+    '<feed xmlns="http://www.w3.org/2005/Atom">\n' +
+    entries.join("\n") +
+    "\n</feed>\n"
+  );
+}
+
+function atomEntry(tag, href) {
+  return (
+    "<entry>" +
+    `<title>${tag}</title>` +
+    `<link rel="alternate" type="text/html" href="${href}"/>` +
+    "</entry>"
+  );
 }
 
 // ---- 参数解析 ----
@@ -977,11 +1013,16 @@ test("REPLY9842_RS_VERSION 优先：接受裸版本/v-/rs-v- 三种写法且不�
       source: "github",
     });
     let calls = 0;
+    let ghCalls = 0;
     for (const input of ["0.3.0", "v0.3.0", "rs-v0.3.0"]) {
       await withEnv(input, async () => {
         const r = await resolveRsVersion({
           cacheRoot: dir,
           now: () => NOW,
+          ghRunner: () => {
+            ghCalls++;
+            throw new Error("不应调用 gh");
+          },
           fetchImpl: async () => {
             calls++;
             throw new Error("不应发请求");
@@ -993,6 +1034,7 @@ test("REPLY9842_RS_VERSION 优先：接受裸版本/v-/rs-v- 三种写法且不�
       });
     }
     assert.strictEqual(calls, 0);
+    assert.strictEqual(ghCalls, 0, "环境变量覆盖优先于 gh CLI");
   } finally {
     rmDir(dir);
   }
@@ -1002,26 +1044,32 @@ test("缓存未过期：直接命中，不发请求", async () => {
   const dir = mkTmpDir();
   try {
     writeCache(dir, {
-      version: "0.2.4",
+      version: "0.2.5",
       assets: ["cli-darwin-arm64", "server-darwin-arm64"],
       checkedAt: NOW - 60_000,
       source: "github",
     });
     let calls = 0;
+    let ghCalls = 0;
     await withEnv(undefined, async () => {
       const r = await resolveRsVersion({
         cacheRoot: dir,
         now: () => NOW,
+        ghRunner: () => {
+          ghCalls++;
+          throw new Error("不应调用 gh");
+        },
         fetchImpl: async () => {
           calls++;
           throw new Error("不应发请求");
         },
       });
-      assert.strictEqual(r.version, "0.2.4");
+      assert.strictEqual(r.version, "0.2.5");
       assert.deepStrictEqual(r.assets, ["cli-darwin-arm64", "server-darwin-arm64"]);
       assert.strictEqual(r.warning, undefined, "新鲜缓存命中是正常路径，不打印 warning");
     });
     assert.strictEqual(calls, 0);
+    assert.strictEqual(ghCalls, 0);
   } finally {
     rmDir(dir);
   }
@@ -1035,6 +1083,8 @@ test("API 成功：只认 v* 前缀，取最新非 draft（prerelease 允许）�
       const r = await resolveRsVersion({
         cacheRoot: dir,
         now: () => NOW,
+        ghRunner: noGh,
+        env: {},
         fetchImpl: async (url, init) => {
           calls.push({ url, init });
           return apiResponse([
@@ -1061,11 +1111,11 @@ test("API 成功：只认 v* 前缀，取最新非 draft（prerelease 允许）�
       assert.strictEqual(r.warning, undefined, "正常路径不打印 warning");
     });
 
-    assert.strictEqual(calls.length, 1);
+    assert.strictEqual(calls.length, 1, "直连成功不应再走镜像");
     assert.strictEqual(calls[0].url, RS_RELEASES_API);
     assert.strictEqual(calls[0].init.headers.Accept, "application/vnd.github+json");
     assert.ok(calls[0].init.headers["User-Agent"], "GitHub API 要求 User-Agent");
-    assert.ok(calls[0].init.signal, "必须带 2 秒超时的 AbortSignal");
+    assert.ok(calls[0].init.signal, "必须带超时 AbortSignal");
 
     const cached = readCache(dir);
     assert.strictEqual(cached.version, "0.1.0");
@@ -1077,11 +1127,11 @@ test("API 成功：只认 v* 前缀，取最新非 draft（prerelease 允许）�
   }
 });
 
-test("API 失败 + 过期缓存：继续用旧值并给出 warning，checkedAt 刷新避免反复等超时", async () => {
+test("API 失败 + 过期缓存（>= 默认版本）：继续用旧值并给出 warning，checkedAt 只按失败短 TTL 保鲜", async () => {
   const dir = mkTmpDir();
   try {
     writeCache(dir, {
-      version: "0.0.9",
+      version: "0.2.6",
       assets: ["cli-darwin-arm64"],
       checkedAt: NOW - 2 * HOUR,
       source: "github",
@@ -1090,20 +1140,22 @@ test("API 失败 + 过期缓存：继续用旧值并给出 warning，checkedAt �
       const r = await resolveRsVersion({
         cacheRoot: dir,
         now: () => NOW,
+        ghRunner: noGh,
+        env: {},
         fetchImpl: async () => {
           throw new Error("api.github.com timeout");
         },
       });
-      assert.strictEqual(r.version, "0.0.9");
+      assert.strictEqual(r.version, "0.2.6");
       assert.deepStrictEqual(r.assets, ["cli-darwin-arm64"]);
       assert.strictEqual(r.source, "github");
-      assert.match(r.warning, /^reply9842: 版本发现失败，沿用缓存 v0\.0\.9/);
+      assert.match(r.warning, /^reply9842: 版本发现失败，沿用缓存 v0\.2\.6/);
       assert.match(r.warning, /可能不是最新/);
 
-      // 失败也缓存一个 TTL：下次不能再次白等网络超时
+      // 失败也只缓存一个短 TTL：不能把旧缓存继续当成 1 小时的「新鲜」结果
       const cached = readCache(dir);
       assert.strictEqual(cached.checkedAt, NOW);
-      assert.strictEqual(cached.version, "0.0.9");
+      assert.strictEqual(cached.version, "0.2.6");
       assert.strictEqual(cached.source, "github");
       assert.deepStrictEqual(cached.assets, ["cli-darwin-arm64"]);
     });
@@ -1112,7 +1164,7 @@ test("API 失败 + 过期缓存：继续用旧值并给出 warning，checkedAt �
   }
 });
 
-test("API 失败 + 无缓存 → version = 0.2.5，写 fallback 缓存，第二次不再等网络", async () => {
+test("API 失败 + 无缓存 → version = 0.2.5，写 fallback 缓存，短 TTL 内不再等网络", async () => {
   const dir = mkTmpDir();
   try {
     await withEnv(undefined, async () => {
@@ -1125,6 +1177,8 @@ test("API 失败 + 无缓存 → version = 0.2.5，写 fallback 缓存，第二�
       const first = await resolveRsVersion({
         cacheRoot: dir,
         now: () => NOW,
+        ghRunner: noGh,
+        env: {},
         fetchImpl: failed,
       });
       assert.strictEqual(first.version, RS_DEFAULT_VERSION);
@@ -1135,22 +1189,36 @@ test("API 失败 + 无缓存 → version = 0.2.5，写 fallback 缓存，第二�
       assert.match(first.warning, new RegExp(`默认 v${RS_DEFAULT_VERSION.replace(/\./g, "\\.")}`));
       assert.match(first.warning, /默认 v0\.2\.5/);
       assert.match(first.warning, /REPLY9842_RS_VERSION 指定/);
-      assert.strictEqual(calls, 1);
+      assert.ok(calls >= 1, "必须至少尝试一次 API 发现");
 
       const cached = readCache(dir);
       assert.strictEqual(cached.version, RS_DEFAULT_VERSION);
       assert.strictEqual(cached.version, "0.2.5");
       assert.strictEqual(cached.source, "fallback");
+      assert.strictEqual(cached.checkedAt, NOW);
 
-      // 缓存新鲜期内直接命中，不重新等 2 秒超时
+      // 失败缓存只在短 TTL 内命中，不重新等整条发现链
+      const callsBefore = calls;
       const second = await resolveRsVersion({
         cacheRoot: dir,
         now: () => NOW + 1000,
+        ghRunner: noGh,
+        env: {},
         fetchImpl: failed,
       });
       assert.strictEqual(second.version, RS_DEFAULT_VERSION);
       assert.strictEqual(second.warning, undefined, "新鲜缓存命中不再重复提示");
-      assert.strictEqual(calls, 1);
+      assert.strictEqual(calls, callsBefore, "短 TTL 内不重新请求");
+
+      // 超过失败 TTL 必须重试发现
+      await resolveRsVersion({
+        cacheRoot: dir,
+        now: () => NOW + RS_FAILURE_TTL_MS + 1,
+        ghRunner: noGh,
+        env: {},
+        fetchImpl: failed,
+      });
+      assert.ok(calls > callsBefore, "超过失败 TTL 后必须重新尝试发现");
     });
   } finally {
     rmDir(dir);
@@ -1164,10 +1232,16 @@ test("非法 tag_name 被拒绝 → fallback", async () => {
       const r = await resolveRsVersion({
         cacheRoot: dir,
         now: () => NOW,
-        fetchImpl: async () =>
-          apiResponse([
-            { draft: false, prerelease: true, tag_name: "v../etc/passwd", assets: [] },
-          ]),
+        ghRunner: noGh,
+        env: {},
+        fetchImpl: async (url) => {
+          if (url === RS_RELEASES_API) {
+            return apiResponse([
+              { draft: false, prerelease: true, tag_name: "v../etc/passwd", assets: [] },
+            ]);
+          }
+          throw new Error("not found");
+        },
       });
       assert.strictEqual(r.version, RS_DEFAULT_VERSION);
       assert.strictEqual(readCache(dir).source, "fallback");
@@ -1184,13 +1258,19 @@ test("历史 rs-v* 镜像 tag 不会被新前缀误判为版本 → fallback", a
       const r = await resolveRsVersion({
         cacheRoot: dir,
         now: () => NOW,
-        fetchImpl: async () =>
-          apiResponse([
-            // "rs-v0.2.4" 首字符是 r，不以 "v" 开头 → startsWith("v") 不匹配
-            { draft: false, tag_name: "rs-v0.2.4", assets: [{ name: "cli-darwin-arm64" }] },
-            // 同理：其它非 v 前缀的 tag 也不能被当成版本
-            { draft: false, tag_name: "nightly", assets: [{ name: "cli-darwin-arm64" }] },
-          ]),
+        ghRunner: noGh,
+        env: {},
+        fetchImpl: async (url) => {
+          if (url === RS_RELEASES_API) {
+            return apiResponse([
+              // "rs-v0.2.4" 首字符是 r，不以 "v" 开头 → startsWith("v") 不匹配
+              { draft: false, tag_name: "rs-v0.2.4", assets: [{ name: "cli-darwin-arm64" }] },
+              // 同理：其它非 v 前缀的 tag 也不能被当成版本
+              { draft: false, tag_name: "nightly", assets: [{ name: "cli-darwin-arm64" }] },
+            ]);
+          }
+          throw new Error("not found");
+        },
       });
       assert.strictEqual(r.version, RS_DEFAULT_VERSION);
       assert.strictEqual(r.version, "0.2.5");
@@ -1211,13 +1291,20 @@ test("API 403/500 → fallback 且不抛，warning 说明原因", async () => {
         const r = await resolveRsVersion({
           cacheRoot: dir,
           now: () => NOW,
-          fetchImpl: async () => ({
-            ok: false,
-            status,
-            json: async () => {
-              throw new Error("错误响应不应读取 body");
-            },
-          }),
+          ghRunner: noGh,
+          env: {},
+          fetchImpl: async (url) => {
+            if (url === RS_RELEASES_API) {
+              return {
+                ok: false,
+                status,
+                json: async () => {
+                  throw new Error("错误响应不应读取 body");
+                },
+              };
+            }
+            throw new Error(`HTTP ${status}`);
+          },
         });
         assert.strictEqual(r.version, RS_DEFAULT_VERSION);
         assert.strictEqual(r.version, "0.2.5");
@@ -1248,7 +1335,13 @@ test("API 返回非数组或非法 JSON → fallback，不抛", async () => {
     const dir = mkTmpDir();
     try {
       await withEnv(undefined, async () => {
-        const r = await resolveRsVersion({ cacheRoot: dir, now: () => NOW, fetchImpl: impl });
+        const r = await resolveRsVersion({
+          cacheRoot: dir,
+          now: () => NOW,
+          ghRunner: noGh,
+          env: {},
+          fetchImpl: async (url) => (url === RS_RELEASES_API ? impl() : Promise.reject(new Error("down"))),
+        });
         assert.strictEqual(r.version, RS_DEFAULT_VERSION);
         assert.match(r.warning, /无法获取 Rust 版的最新版本/);
       });
@@ -1259,11 +1352,11 @@ test("API 返回非数组或非法 JSON → fallback，不抛", async () => {
   }
 });
 
-test("过期缓存刷新失败：checkedAt 重写为当前时间，TTL 内不重复请求", async () => {
+test("过期缓存刷新失败：checkedAt 重写为当前时间，失败短 TTL 内不重复请求，TTL 后重试", async () => {
   const dir = mkTmpDir();
   try {
     writeCache(dir, {
-      version: "0.0.9",
+      version: "0.2.6",
       assets: ["cli-darwin-arm64"],
       checkedAt: NOW - 2 * HOUR,
       source: "github",
@@ -1274,15 +1367,29 @@ test("过期缓存刷新失败：checkedAt 重写为当前时间，TTL 内不重
       throw new Error("network down");
     };
     await withEnv(undefined, async () => {
-      await resolveRsVersion({ cacheRoot: dir, now: () => NOW, fetchImpl: failed });
+      await resolveRsVersion({ cacheRoot: dir, now: () => NOW, ghRunner: noGh, env: {}, fetchImpl: failed });
+      const after = calls;
       const r = await resolveRsVersion({
         cacheRoot: dir,
         now: () => NOW + 1000,
+        ghRunner: noGh,
+        env: {},
         fetchImpl: failed,
       });
-      assert.strictEqual(calls, 1, "失败结果也要缓存一个 TTL");
-      assert.strictEqual(r.version, "0.0.9");
+      assert.strictEqual(calls, after, "失败结果只在短 TTL 内缓存");
+      assert.strictEqual(r.version, "0.2.6");
       assert.strictEqual(r.warning, undefined, "缓存命中不再重复提示");
+
+      const retry = await resolveRsVersion({
+        cacheRoot: dir,
+        now: () => NOW + RS_FAILURE_TTL_MS + 1,
+        ghRunner: noGh,
+        env: {},
+        fetchImpl: failed,
+      });
+      assert.ok(calls > after, "超过失败 TTL 必须重新请求");
+      assert.strictEqual(retry.version, "0.2.6");
+      assert.match(retry.warning, /版本发现失败/);
     });
   } finally {
     rmDir(dir);
@@ -1293,7 +1400,7 @@ test("缓存 TTL 恰好 1 小时 → 视为过期并重新请求", async () => {
   const dir = mkTmpDir();
   try {
     writeCache(dir, {
-      version: "0.0.1",
+      version: "0.2.5",
       assets: ["cli-darwin-arm64"],
       checkedAt: NOW - HOUR,
       source: "github",
@@ -1303,13 +1410,18 @@ test("缓存 TTL 恰好 1 小时 → 视为过期并重新请求", async () => {
       const r = await resolveRsVersion({
         cacheRoot: dir,
         now: () => NOW,
-        fetchImpl: async () => {
-          calls++;
-          return apiResponse([{ draft: false, tag_name: "v0.2.4", assets: [] }]);
+        ghRunner: noGh,
+        env: {},
+        fetchImpl: async (url) => {
+          if (url === RS_RELEASES_API) {
+            calls++;
+            return apiResponse([{ draft: false, tag_name: "v0.2.7", assets: [] }]);
+          }
+          throw new Error("down");
         },
       });
       assert.strictEqual(calls, 1, "恰好 1 小时的缓存必须重新请求");
-      assert.strictEqual(r.version, "0.2.4");
+      assert.strictEqual(r.version, "0.2.7");
       assert.strictEqual(r.warning, undefined);
     });
   } finally {
@@ -1331,11 +1443,16 @@ test("缓存 version 投毒（../../x）→ 拒绝并重新解析", async () => 
       const r = await resolveRsVersion({
         cacheRoot: dir,
         now: () => NOW,
-        fetchImpl: async () => {
-          calls++;
-          return apiResponse([
-            { draft: false, tag_name: "v0.3.0", assets: [{ name: "cli-darwin-arm64" }] },
-          ]);
+        ghRunner: noGh,
+        env: {},
+        fetchImpl: async (url) => {
+          if (url === RS_RELEASES_API) {
+            calls++;
+            return apiResponse([
+              { draft: false, tag_name: "v0.3.0", assets: [{ name: "cli-darwin-arm64" }] },
+            ]);
+          }
+          throw new Error("down");
         },
       });
       assert.strictEqual(calls, 1, "被投毒的缓存不能命中");
@@ -1351,7 +1468,7 @@ test("缓存 checkedAt 在未来 → 视为过期并重新请求", async () => {
   const dir = mkTmpDir();
   try {
     writeCache(dir, {
-      version: "0.0.1",
+      version: "0.2.5",
       assets: [],
       checkedAt: NOW + HOUR,
       source: "github",
@@ -1361,9 +1478,14 @@ test("缓存 checkedAt 在未来 → 视为过期并重新请求", async () => {
       const r = await resolveRsVersion({
         cacheRoot: dir,
         now: () => NOW,
-        fetchImpl: async () => {
-          calls++;
-          return apiResponse([{ draft: false, tag_name: "v0.4.0", assets: [] }]);
+        ghRunner: noGh,
+        env: {},
+        fetchImpl: async (url) => {
+          if (url === RS_RELEASES_API) {
+            calls++;
+            return apiResponse([{ draft: false, tag_name: "v0.4.0", assets: [] }]);
+          }
+          throw new Error("down");
         },
       });
       assert.strictEqual(calls, 1);
@@ -1381,11 +1503,17 @@ test("draft 缺失（undefined）→ 跳过，不误选", async () => {
       const r = await resolveRsVersion({
         cacheRoot: dir,
         now: () => NOW,
-        fetchImpl: async () =>
-          apiResponse([
-            { tag_name: "v9.9.9", assets: [{ name: "cli-linux-amd64" }] },
-            { draft: false, tag_name: "v0.1.0", assets: [] },
-          ]),
+        ghRunner: noGh,
+        env: {},
+        fetchImpl: async (url) => {
+          if (url === RS_RELEASES_API) {
+            return apiResponse([
+              { tag_name: "v9.9.9", assets: [{ name: "cli-linux-amd64" }] },
+              { draft: false, tag_name: "v0.1.0", assets: [] },
+            ]);
+          }
+          throw new Error("down");
+        },
       });
       assert.strictEqual(r.version, "0.1.0");
     });
@@ -1401,15 +1529,640 @@ test("非法 v<版本> tag → 跳过并继续找下一条", async () => {
       const r = await resolveRsVersion({
         cacheRoot: dir,
         now: () => NOW,
-        fetchImpl: async () =>
-          apiResponse([
-            { draft: false, tag_name: "v../etc/passwd", assets: [] },
-            { draft: false, tag_name: "v0.5.0", assets: [{ name: "cli-darwin-arm64" }] },
-          ]),
+        ghRunner: noGh,
+        env: {},
+        fetchImpl: async (url) => {
+          if (url === RS_RELEASES_API) {
+            return apiResponse([
+              { draft: false, tag_name: "v../etc/passwd", assets: [] },
+              { draft: false, tag_name: "v0.5.0", assets: [{ name: "cli-darwin-arm64" }] },
+            ]);
+          }
+          throw new Error("down");
+        },
       });
       assert.strictEqual(r.version, "0.5.0");
       assert.deepStrictEqual(r.assets, ["cli-darwin-arm64"]);
     });
+  } finally {
+    rmDir(dir);
+  }
+});
+
+// ---- 版本发现回退链（gh CLI → API → 镜像 API → releases/latest → Atom） ----
+
+test("版本发现：gh CLI 成功时优先采用，fetch 完全不调用", async () => {
+  const dir = mkTmpDir();
+  try {
+    const ghCalls = [];
+    const r = await resolveRsVersion({
+      cacheRoot: dir,
+      now: () => NOW,
+      ghRunner: (args) => {
+        ghCalls.push(args);
+        return ghOk([
+          { draft: false, prerelease: true, tag_name: "v0.2.8", assets: [{ name: "cli-darwin-arm64" }] },
+        ])();
+      },
+      env: {},
+      fetchImpl: async () => {
+        throw new Error("gh 成功时不应调用 fetch");
+      },
+    });
+    assert.strictEqual(r.version, "0.2.8");
+    assert.deepStrictEqual(r.assets, ["cli-darwin-arm64"]);
+    assert.strictEqual(r.source, "github");
+    assert.strictEqual(r.warning, undefined);
+    assert.deepStrictEqual(ghCalls, [RS_GH_ARGS], "应调用 gh api repos/jixoai/reply9842-rs/releases?per_page=100");
+    assert.deepStrictEqual(RS_GH_ARGS, ["api", "repos/jixoai/reply9842-rs/releases?per_page=100"]);
+    const cached = readCache(dir);
+    assert.strictEqual(cached.version, "0.2.8");
+    assert.strictEqual(cached.checkedAt, NOW);
+  } finally {
+    rmDir(dir);
+  }
+});
+
+test("版本发现：gh 缺失 / 非零退出 / 输出非 JSON 都静默回落到直连 API", async () => {
+  for (const ghRunner of [
+    noGh,
+    missingGh,
+    () => {
+      throw new Error("spawn ENOENT");
+    },
+    () => ({ status: 0, stdout: "not json", stderr: "" }),
+    () => ({ status: 0, stdout: JSON.stringify({ message: "rate limited" }), stderr: "" }),
+  ]) {
+    const dir = mkTmpDir();
+    try {
+      const calls = [];
+      const r = await resolveRsVersion({
+        cacheRoot: dir,
+        now: () => NOW,
+        ghRunner,
+        env: {},
+        fetchImpl: async (url) => {
+          calls.push(url);
+          if (url === RS_RELEASES_API) {
+            return apiResponse([
+              { draft: false, prerelease: true, tag_name: "v0.2.7", assets: [{ name: "cli-darwin-arm64" }] },
+            ]);
+          }
+          throw new Error("direct 已成功，不应再请求镜像");
+        },
+      });
+      assert.strictEqual(r.version, "0.2.7");
+      assert.deepStrictEqual(calls, [RS_RELEASES_API]);
+      assert.strictEqual(r.warning, undefined);
+    } finally {
+      rmDir(dir);
+    }
+  }
+});
+
+test("版本发现：直连 API 失败 → 按默认镜像顺序尝试，gh-proxy 镜像 API 成功即用", async () => {
+  const dir = mkTmpDir();
+  try {
+    const calls = [];
+    const mirrorUrl = `https://gh-proxy.com/${RS_RELEASES_API}`;
+    const r = await resolveRsVersion({
+      cacheRoot: dir,
+      now: () => NOW,
+      ghRunner: noGh,
+      env: {},
+      fetchImpl: async (url) => {
+        calls.push(url);
+        if (url === RS_RELEASES_API) throw new Error("api.github.com unreachable");
+        if (url === mirrorUrl) {
+          return apiResponse([
+            { draft: false, prerelease: true, tag_name: "v0.2.9", assets: [{ name: "cli-darwin-arm64" }] },
+          ]);
+        }
+        throw new Error(`unexpected URL: ${url}`);
+      },
+    });
+    assert.strictEqual(r.version, "0.2.9");
+    assert.deepStrictEqual(r.assets, ["cli-darwin-arm64"]);
+    assert.strictEqual(r.source, "github");
+    assert.strictEqual(calls[0], RS_RELEASES_API, "默认列表含直连，先试直连一次");
+    assert.strictEqual(calls[1], mirrorUrl);
+    assert.strictEqual(calls.length, 2, "镜像成功即停止回退");
+  } finally {
+    rmDir(dir);
+  }
+});
+
+test("版本发现：REPLY9842_MIRROR 只配镜像时不偷偷直连，配置非法时退回直连不崩", async () => {
+  const dir = mkTmpDir();
+  try {
+    const calls = [];
+    const mirrorUrl = `https://my.mirror/${RS_RELEASES_API}`;
+    const r = await resolveRsVersion({
+      cacheRoot: dir,
+      now: () => NOW,
+      ghRunner: noGh,
+      env: { REPLY9842_MIRROR: "https://my.mirror/" },
+      fetchImpl: async (url) => {
+        calls.push(url);
+        if (url === mirrorUrl) {
+          return apiResponse([{ draft: false, tag_name: "v0.2.7", assets: [] }]);
+        }
+        throw new Error(`unexpected URL: ${url}`);
+      },
+    });
+    assert.strictEqual(r.version, "0.2.7");
+    assert.deepStrictEqual(calls, [mirrorUrl], "显式只配镜像时不得访问直连 URL");
+
+    const dir2 = mkTmpDir();
+    try {
+      const directCalls = [];
+      const r2 = await resolveRsVersion({
+        cacheRoot: dir2,
+        now: () => NOW,
+        ghRunner: noGh,
+        env: { REPLY9842_MIRROR: "not-a-url" },
+        fetchImpl: async (url) => {
+          directCalls.push(url);
+          if (url === RS_RELEASES_API) {
+            return apiResponse([{ draft: false, tag_name: "v0.2.7", assets: [] }]);
+          }
+          throw new Error("unexpected");
+        },
+      });
+      assert.strictEqual(r2.version, "0.2.7");
+      assert.deepStrictEqual(directCalls, [RS_RELEASES_API], "镜像配置非法时退回直连，不抛异常");
+    } finally {
+      rmDir(dir2);
+    }
+  } finally {
+    rmDir(dir);
+  }
+});
+
+test("版本发现：releases/latest 302 Location 含 /releases/tag/v0.2.6 → 版本 0.2.6，assets 未知", async () => {
+  const dir = mkTmpDir();
+  try {
+    const calls = [];
+    const r = await resolveRsVersion({
+      cacheRoot: dir,
+      now: () => NOW,
+      ghRunner: noGh,
+      env: {},
+      fetchImpl: async (url, init) => {
+        calls.push({ url, init });
+        if (url === RS_RELEASES_API || url.endsWith(`/${RS_RELEASES_API.replace(/^https:\/\//, "")}`)) {
+          throw new Error("API blocked");
+        }
+        if (url === RS_RELEASES_LATEST) {
+          return httpResponse({
+            status: 302,
+            headers: {
+              location:
+                `https://github.com/${RS_RELEASE_REPO}/releases/tag/v0.2.6`,
+            },
+          });
+        }
+        throw new Error(`unexpected URL: ${url}`);
+      },
+    });
+    assert.strictEqual(r.version, "0.2.6");
+    assert.strictEqual(r.assets, null, "重定向只给版本号，assets 未知");
+    assert.strictEqual(r.source, "latest");
+    assert.strictEqual(r.warning, undefined);
+    const latestCall = calls.find((c) => c.url === RS_RELEASES_LATEST);
+    assert.ok(latestCall, "应请求 releases/latest（直连）");
+    assert.strictEqual(latestCall.init.redirect, "manual");
+    assert.strictEqual(readCache(dir).version, "0.2.6");
+  } finally {
+    rmDir(dir);
+  }
+});
+
+test("版本发现：gh-proxy 改写 Location（/#https://github.com/...）仍能正则取出 tag", async () => {
+  const dir = mkTmpDir();
+  try {
+    const r = await resolveRsVersion({
+      cacheRoot: dir,
+      now: () => NOW,
+      ghRunner: noGh,
+      env: {},
+      fetchImpl: async (url) => {
+        if (url === RS_RELEASES_API) throw new Error("API blocked");
+        if (url === `https://gh-proxy.com/${RS_RELEASES_API}`) throw new Error("mirror API blocked");
+        if (url === `https://gh-proxy.com/${RS_RELEASES_LATEST}`) {
+          return httpResponse({
+            status: 302,
+            headers: { location: "/#https://github.com/jixoai/reply9842-rs/releases/tag/v0.2.7" },
+          });
+        }
+        throw new Error(`unexpected URL: ${url}`);
+      },
+    });
+    assert.strictEqual(r.version, "0.2.7");
+    assert.strictEqual(r.source, "latest");
+    assert.strictEqual(r.assets, null);
+  } finally {
+    rmDir(dir);
+  }
+});
+
+test("版本发现：releases/latest 302 到 /releases（prerelease 仓库无 latest tag）→ 回落 Atom feed 取第一个合法 v tag", async () => {
+  const dir = mkTmpDir();
+  try {
+    const atomUrl = `https://github.com/${RS_RELEASE_REPO}/releases.atom`;
+    const calls = [];
+    const feed = atomFeed([
+      atomEntry("v0.2.8", `https://github.com/${RS_RELEASE_REPO}/releases/tag/v0.2.8`),
+      atomEntry("v0.2.9", `https://github.com/${RS_RELEASE_REPO}/releases/tag/v0.2.9`),
+    ]);
+    const r = await resolveRsVersion({
+      cacheRoot: dir,
+      now: () => NOW,
+      ghRunner: noGh,
+      env: {},
+      fetchImpl: async (url) => {
+        calls.push(url);
+        if (url === RS_RELEASES_API) throw new Error("API blocked");
+        if (url === RS_RELEASES_LATEST) {
+          return httpResponse({
+            status: 302,
+            headers: { location: `https://github.com/${RS_RELEASE_REPO}/releases` },
+          });
+        }
+        if (url === RS_RELEASES_ATOM) {
+          return { ok: true, status: 200, text: async () => feed };
+        }
+        throw new Error(`unexpected URL: ${url}`);
+      },
+    });
+    assert.strictEqual(r.version, "0.2.8", "取第一个 entry，而不是最后一个");
+    assert.strictEqual(r.assets, null, "Atom 只给版本号，assets 未知");
+    assert.strictEqual(r.source, "atom");
+    assert.ok(calls.includes(RS_RELEASES_LATEST));
+    assert.ok(calls.includes(RS_RELEASES_ATOM));
+    assert.ok(!calls.some((u) => u === `https://gh-proxy.com/${RS_RELEASES_ATOM}`), "直连 Atom 成功即止");
+  } finally {
+    rmDir(dir);
+  }
+});
+
+test("版本发现：直连 Atom 失败 → gh-proxy 的 Atom feed 兜底成功", async () => {
+  const dir = mkTmpDir();
+  try {
+    const atomProxyUrl = `https://gh-proxy.com/${RS_RELEASES_ATOM}`;
+    const calls = [];
+    const feed = atomFeed([
+      atomEntry("v0.2.8", `https://github.com/${RS_RELEASE_REPO}/releases/tag/v0.2.8`),
+    ]);
+    const r = await resolveRsVersion({
+      cacheRoot: dir,
+      now: () => NOW,
+      ghRunner: noGh,
+      env: {},
+      fetchImpl: async (url) => {
+        calls.push(url);
+        if (url === RS_RELEASES_API) throw new Error("API blocked");
+        if (url === `https://gh-proxy.com/${RS_RELEASES_API}`) throw new Error("mirror API blocked");
+        if (url === RS_RELEASES_LATEST) {
+          return httpResponse({
+            status: 302,
+            headers: { location: `https://github.com/${RS_RELEASE_REPO}/releases` },
+          });
+        }
+        if (url === RS_RELEASES_ATOM) throw new Error("direct atom blocked");
+        if (url === atomProxyUrl) {
+          return { ok: true, status: 200, text: async () => feed };
+        }
+        throw new Error(`unexpected URL: ${url}`);
+      },
+    });
+    assert.strictEqual(r.version, "0.2.8");
+    assert.strictEqual(r.source, "atom");
+    assert.ok(calls.includes(atomProxyUrl), "应尝试 gh-proxy 的 Atom feed");
+  } finally {
+    rmDir(dir);
+  }
+});
+
+test("版本发现：所有路径都失败且缓存版本 0.2.4 落后于内置 0.2.5 → 抬到 0.2.5 并写缓存，warning 提示", async () => {
+  const dir = mkTmpDir();
+  try {
+    writeCache(dir, {
+      version: "0.2.4",
+      assets: ["cli-darwin-arm64"],
+      checkedAt: NOW - 60_000, // 旧启动器可能刚把 checkedAt 续新，不能信它
+      source: "github",
+    });
+    const r = await resolveRsVersion({
+      cacheRoot: dir,
+      now: () => NOW,
+      ghRunner: noGh,
+      env: {},
+      fetchImpl: async () => {
+        throw new Error("network down");
+      },
+    });
+    assert.strictEqual(r.version, RS_DEFAULT_VERSION);
+    assert.strictEqual(r.version, "0.2.5");
+    assert.strictEqual(r.source, "fallback");
+    assert.match(r.warning, /版本发现失败|无法获取 Rust 版的最新版本/);
+    assert.match(r.warning, /默认 v0\.2\.5/);
+    const cached = readCache(dir);
+    assert.strictEqual(cached.version, "0.2.5");
+    assert.strictEqual(cached.source, "fallback");
+    assert.strictEqual(cached.checkedAt, NOW);
+  } finally {
+    rmDir(dir);
+  }
+});
+
+test("版本发现：落后缓存的 checkedAt 很新也必须重新发现；发现成功则用新版本", async () => {
+  const dir = mkTmpDir();
+  try {
+    writeCache(dir, {
+      version: "0.2.4",
+      assets: ["cli-darwin-arm64"],
+      checkedAt: NOW - 60_000,
+      source: "github",
+    });
+    const r = await resolveRsVersion({
+      cacheRoot: dir,
+      now: () => NOW,
+      ghRunner: noGh,
+      env: {},
+      fetchImpl: async (url) => {
+        if (url === RS_RELEASES_API) {
+          return apiResponse([
+            { draft: false, prerelease: true, tag_name: "v0.3.0", assets: [{ name: "cli-darwin-arm64" }] },
+          ]);
+        }
+        throw new Error("unexpected");
+      },
+    });
+    assert.strictEqual(r.version, "0.3.0");
+    assert.strictEqual(readCache(dir).version, "0.3.0");
+  } finally {
+    rmDir(dir);
+  }
+});
+
+test("版本发现：全部失败 + 缓存 >= 默认版本 → 用缓存，checkedAt 只按失败短 TTL 保鲜，之后重试", async () => {
+  const dir = mkTmpDir();
+  try {
+    writeCache(dir, {
+      version: "0.2.6",
+      assets: ["cli-darwin-arm64"],
+      checkedAt: NOW - 2 * HOUR,
+      source: "github",
+    });
+    let fetches = 0;
+    const fail = async () => {
+      fetches++;
+      throw new Error("offline");
+    };
+    const first = await resolveRsVersion({
+      cacheRoot: dir,
+      now: () => NOW,
+      ghRunner: noGh,
+      env: {},
+      fetchImpl: fail,
+    });
+    assert.strictEqual(first.version, "0.2.6");
+    assert.deepStrictEqual(first.assets, ["cli-darwin-arm64"]);
+    assert.match(first.warning, /^reply9842: 版本发现失败，沿用缓存 v0\.2\.6（可能不是最新）。$/);
+    const cached = readCache(dir);
+    assert.strictEqual(cached.checkedAt, NOW);
+
+    const fetchesAfterFirst = fetches;
+    const within = await resolveRsVersion({
+      cacheRoot: dir,
+      now: () => NOW + 60_000,
+      ghRunner: noGh,
+      env: {},
+      fetchImpl: fail,
+    });
+    assert.strictEqual(within.version, "0.2.6");
+    assert.strictEqual(within.warning, undefined, "失败短 TTL 内命中缓存不重复提示");
+    assert.strictEqual(fetches, fetchesAfterFirst, "NOW+1min 不应重试");
+
+    const afterTtl = await resolveRsVersion({
+      cacheRoot: dir,
+      now: () => NOW + 6 * 60_000,
+      ghRunner: noGh,
+      env: {},
+      fetchImpl: fail,
+    });
+    assert.ok(fetches > fetchesAfterFirst, "NOW+6min 超过 5 分钟失败 TTL，必须重试");
+    assert.strictEqual(afterTtl.version, "0.2.6");
+  } finally {
+    rmDir(dir);
+  }
+});
+
+test("版本发现：非法 tag 在所有路径都跳过（gh / API / latest / Atom）", async () => {
+  // gh：非法 tag 在前，合法 tag 在后
+  {
+    const dir = mkTmpDir();
+    try {
+      const r = await resolveRsVersion({
+        cacheRoot: dir,
+        now: () => NOW,
+        ghRunner: ghOk([
+          { draft: false, tag_name: "v../etc/passwd", assets: [] },
+          { draft: false, tag_name: "rs-v0.9.9", assets: [] },
+          { draft: true, tag_name: "v0.9.8", assets: [] },
+          { draft: false, tag_name: "v0.2.8", assets: [] },
+        ]),
+        env: {},
+        fetchImpl: async () => {
+          throw new Error("gh 已成功不应 fetch");
+        },
+      });
+      assert.strictEqual(r.version, "0.2.8");
+    } finally {
+      rmDir(dir);
+    }
+  }
+  // gh 列表全是非法 tag → 回落到 API，API 也全是非法 → 走到 Atom
+  {
+    const dir = mkTmpDir();
+    try {
+      const feed = atomFeed([
+        atomEntry("v../bad", `https://github.com/${RS_RELEASE_REPO}/releases/tag/v../bad`),
+        atomEntry("v0.3.1", `https://github.com/${RS_RELEASE_REPO}/releases/tag/v0.3.1`),
+      ]);
+      const r = await resolveRsVersion({
+        cacheRoot: dir,
+        now: () => NOW,
+        ghRunner: ghOk([{ draft: false, tag_name: "v../etc/passwd", assets: [] }]),
+        env: {},
+        fetchImpl: async (url) => {
+          if (url.endsWith(RS_RELEASES_API)) {
+            return apiResponse([
+              { draft: false, tag_name: "v../etc/passwd", assets: [] },
+              { draft: false, tag_name: "nightly", assets: [] },
+            ]);
+          }
+          if (url.endsWith(RS_RELEASES_LATEST)) {
+            return httpResponse({
+              status: 302,
+              headers: { location: `https://github.com/${RS_RELEASE_REPO}/releases/tag/v../etc` },
+            });
+          }
+          if (url.endsWith(RS_RELEASES_ATOM)) {
+            return { ok: true, status: 200, text: async () => feed };
+          }
+          throw new Error(`unexpected URL: ${url}`);
+        },
+      });
+      assert.strictEqual(r.version, "0.3.1", "首个合法 tag 来自第二个 Atom entry");
+      assert.strictEqual(r.source, "atom");
+    } finally {
+      rmDir(dir);
+    }
+  }
+});
+
+test("版本发现：Atom 里没有合法 v* tag → fallback 到内置默认版本", async () => {
+  const dir = mkTmpDir();
+  try {
+    const feed = atomFeed([
+      atomEntry("nightly", `https://github.com/${RS_RELEASE_REPO}/releases/tag/nightly`),
+      atomEntry("v../bad", `https://github.com/${RS_RELEASE_REPO}/releases/tag/v../bad`),
+    ]);
+    const r = await resolveRsVersion({
+      cacheRoot: dir,
+      now: () => NOW,
+      ghRunner: noGh,
+      env: {},
+      fetchImpl: async (url) => {
+        if (url.endsWith(RS_RELEASES_API)) throw new Error("API blocked");
+        if (url.endsWith(RS_RELEASES_LATEST)) {
+          return httpResponse({
+            status: 302,
+            headers: { location: `https://github.com/${RS_RELEASE_REPO}/releases` },
+          });
+        }
+        if (url.endsWith(RS_RELEASES_ATOM)) {
+          return { ok: true, status: 200, text: async () => feed };
+        }
+        throw new Error(`unexpected URL: ${url}`);
+      },
+    });
+    assert.strictEqual(r.version, RS_DEFAULT_VERSION);
+    assert.strictEqual(r.source, "fallback");
+    assert.match(r.warning, /无法获取 Rust 版的最新版本/);
+  } finally {
+    rmDir(dir);
+  }
+});
+
+test("版本发现：assets 未知（Atom 发现）时 ensureBinary/ensureRsGui 不误报缺产物", async () => {
+  const dir = mkTmpDir();
+  try {
+    const r = await resolveRsVersion({
+      cacheRoot: dir,
+      now: () => NOW,
+      ghRunner: noGh,
+      env: {},
+      fetchImpl: async (url) => {
+        if (url.endsWith(RS_RELEASES_API)) throw new Error("API blocked");
+        if (url.endsWith(RS_RELEASES_LATEST)) {
+          return httpResponse({
+            status: 302,
+            headers: { location: `https://github.com/${RS_RELEASE_REPO}/releases` },
+          });
+        }
+        if (url.endsWith(RS_RELEASES_ATOM)) {
+          return {
+            ok: true,
+            status: 200,
+            text: async () =>
+              atomFeed([
+                atomEntry("v0.2.9", `https://github.com/${RS_RELEASE_REPO}/releases/tag/v0.2.9`),
+              ]),
+          };
+        }
+        throw new Error(`unexpected URL: ${url}`);
+      },
+    });
+    assert.strictEqual(r.version, "0.2.9");
+    // ensureRsGui 的预检条件是 Array.isArray(assets) && assets.length > 0；
+    // assets 为 null 时不应因「列表里没有 zip」提前报错，而应进入下载阶段。
+    let downloaded = false;
+    const fetchImpl = async (url) => {
+      if (url.endsWith("/SHA256SUMS.txt")) return { ok: false, status: 404, text: async () => "" };
+      if (url.endsWith(`/${RS_GUI_ASSET_WINDOWS}`)) {
+        downloaded = true;
+        return { ok: false, status: 500, text: async () => "" };
+      }
+      throw new Error(`unexpected URL: ${url}`);
+    };
+    await assert.rejects(
+      ensureRsGui(r.version, {
+        cacheRoot: dir,
+        ...WIN32_X64,
+        prefixes: [""],
+        assets: r.assets,
+        fetchImpl,
+      }),
+      /下载失败/,
+    );
+    assert.ok(downloaded, "assets 未知时应尝试下载，而不是误报「没有此产物」");
+  } finally {
+    rmDir(dir);
+  }
+});
+
+test("版本发现：镜像回退链按默认顺序尝试，且直连只出现一次", async () => {
+  const dir = mkTmpDir();
+  try {
+    const calls = [];
+    const r = await resolveRsVersion({
+      cacheRoot: dir,
+      now: () => NOW,
+      ghRunner: noGh,
+      env: {},
+      fetchImpl: async (url) => {
+        calls.push(url);
+        if (url.endsWith(RS_RELEASES_API)) throw new Error("blocked");
+        if (url.endsWith(RS_RELEASES_LATEST)) throw new Error("latest blocked");
+        if (url.endsWith(RS_RELEASES_ATOM)) throw new Error("atom blocked");
+        throw new Error(`unexpected URL: ${url}`);
+      },
+    });
+    assert.strictEqual(r.version, RS_DEFAULT_VERSION);
+    const apiUrls = calls.filter((u) => u.endsWith(RS_RELEASES_API));
+    assert.deepStrictEqual(apiUrls, [
+      RS_RELEASES_API,
+      `https://gh-proxy.com/${RS_RELEASES_API}`,
+      `https://ghfast.top/${RS_RELEASES_API}`,
+      `https://ghproxy.net/${RS_RELEASES_API}`,
+    ]);
+    const latestUrls = calls.filter((u) => u.endsWith(RS_RELEASES_LATEST));
+    assert.strictEqual(new Set(latestUrls).size, latestUrls.length, "直连不得重复尝试");
+    assert.strictEqual(latestUrls[0], RS_RELEASES_LATEST, "直连排在镜像之前");
+  } finally {
+    rmDir(dir);
+  }
+});
+
+test("版本发现：fetch 收到 AbortSignal 且每次尝试都不复用同一个过期 Signal", async () => {
+  const dir = mkTmpDir();
+  try {
+    const signals = [];
+    await resolveRsVersion({
+      cacheRoot: dir,
+      now: () => NOW,
+      ghRunner: noGh,
+      env: {},
+      fetchImpl: async (url, init) => {
+        signals.push(init && init.signal);
+        throw new Error(`fail ${url}`);
+      },
+    });
+    assert.ok(signals.length > 1);
+    assert.ok(signals.every((s) => s && typeof s.aborted === "boolean"), "每个请求都要带 AbortSignal 超时");
   } finally {
     rmDir(dir);
   }

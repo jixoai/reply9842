@@ -13,6 +13,8 @@
 // 国内加速：GitHub Release 直连在国内经常超时。按前缀顺序尝试（社区惯例的
 // gh-proxy 系列），任一成功即用；全部失败才回退直连。前缀列表可用
 // REPLY9842_MIRROR 环境变量覆盖，见 lib/mirror.js 的契约说明。
+// 版本发现同样走这条镜像链（含 api.github.com 与 releases.atom 的镜像访问），
+// 避免下载能走镜像、版本发现却卡死在直连 api.github.com 上。
 //
 // 断点续传：见 lib/download.js —— 边收边写 .part，中断后下次启动带 Range 续上，
 // 并在 rename 前核对字节数与 SHA256（防「半截二进制跑出 SEGV」）。
@@ -23,7 +25,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const os = require("node:os");
 const crypto = require("node:crypto");
-const { spawn } = require("node:child_process");
+const { spawn, spawnSync } = require("node:child_process");
 
 const PKG = require("../package.json");
 const { MIRROR_ENV, mirrorLabel, resolveMirrors } = require("./mirror");
@@ -58,6 +60,11 @@ const GUI_DRY_RUN_ENV = "REPLY9842_GUI_DRY_RUN";
 // per_page=100：rs 仓库的 release 全是 v*，但版本推得勤，一页 30 条容易
 // 翻不到旧版；版本发现失败会静默退回默认版本，所以宁可一次拿全。
 const RS_RELEASES_API = `https://api.github.com/repos/${RS_RELEASE_REPO}/releases?per_page=100`;
+// /releases/latest 与 Atom feed 只用来兜底发现版本号（assets 未知）：
+// rs 仓库的 release 全是 prerelease，GitHub 的 /releases/latest 会 302 到
+// /releases（没有 tag），这时再退到 releases.atom 里找第一个合法 v* tag。
+const RS_RELEASES_LATEST = `https://github.com/${RS_RELEASE_REPO}/releases/latest`;
+const RS_RELEASES_ATOM = `https://github.com/${RS_RELEASE_REPO}/releases.atom`;
 const RS_VERSION_ENV = "REPLY9842_RS_VERSION";
 // 通道覆盖：REPLY9842_CHANNEL=go 等价于 --go（rs 是默认，无需显式指定）
 const CHANNEL_ENV = "REPLY9842_CHANNEL";
@@ -67,8 +74,15 @@ const CHANNEL_ENV = "REPLY9842_CHANNEL";
 // 永远跑不到新二进制。
 const RS_DEFAULT_VERSION = "0.2.5";
 const RS_CACHE_TTL_MS = 60 * 60 * 1000;
-// API 超时必须覆盖响应体：只计时响应头的话，body 卡住会让默认通道无限等待
-const RS_API_TIMEOUT_MS = 2000;
+// 失败后写回的缓存只保活很短时间：既避免每次启动都白等超时，又不会像
+// 旧实现那样把旧缓存续成 1 小时「新鲜」，让新启动器一直跳过版本发现。
+const RS_FAILURE_TTL_MS = 5 * 60 * 1000;
+// 每个发现尝试的超时必须覆盖响应体：只计时响应头的话，body 卡住会让默认
+// 通道无限等待。版本发现是多段回退链，每段各自短超时，避免一个挂死的端点
+// 拖垮整次启动；gh CLI 可能启动慢一点，单独放宽到 4 秒。
+const RS_API_TIMEOUT_MS = 2500;
+const RS_GH_TIMEOUT_MS = 4000;
+const RS_GH_ARGS = ["api", `repos/${RS_RELEASE_REPO}/releases?per_page=100`];
 // 版本与资产名都会拼进 URL / 缓存路径，来自网络或环境变量时必须先过白名单
 const RS_NAME_RE = /^[0-9A-Za-z][0-9A-Za-z.+_-]*$/;
 
@@ -316,6 +330,8 @@ async function readRsCache(file) {
       assets: normalizeRsAssets(data.assets),
       checkedAt: Number.isFinite(checkedAt) ? checkedAt : 0,
       source: typeof data.source === "string" ? data.source : "cache",
+      // 失败写回的缓存只保活 RS_FAILURE_TTL_MS；旧缓存没有这个字段，按成功缓存处理
+      stale: data.stale === true || data.source === "fallback",
     };
   } catch {
     return null;
@@ -343,29 +359,190 @@ function errorReason(cause) {
   return typeof cause;
 }
 
+/** 只比较主/次/修订号的数值部分：用于判断缓存版本是否落后于内置兜底版本。 */
+function compareRsVersions(a, b) {
+  const parse = (v) => String(v == null ? "" : v).split(/[-+]/)[0]
+    .split(".");
+  const x = parse(a);
+  const y = parse(b);
+  for (let i = 0; i < 3; i++) {
+    const nx = /^\d+$/.test(x[i] || "") ? Number(x[i]) : 0;
+    const ny = /^\d+$/.test(y[i] || "") ? Number(y[i]) : 0;
+    if (nx !== ny) return nx < ny ? -1 : 1;
+  }
+  return 0;
+}
+
+/** 默认的 gh CLI 调用：`gh api ...`，由 gh 自己处理认证，绝不打印凭据。 */
+function defaultGhRunner() {
+  // shell: false：参数是固定数组，不经过 shell 拼接，杜绝注入/引号问题；
+  // Windows 上 libuv 按 PATH/PATHEXT 找到 gh.exe。gh 不存在时返回 error 而非抛错。
+  return spawnSync("gh", RS_GH_ARGS, {
+    encoding: "utf8",
+    timeout: RS_GH_TIMEOUT_MS,
+    windowsHide: true,
+    shell: false,
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+}
+
+/** 从 gh 输出里取 stdout：失败/缺失/非零退出都返回 null，静默走后续回退。 */
+function ghOutputText(result) {
+  if (!result || result.error) return null;
+  if (typeof result === "string") return result;
+  if (result.status !== 0) return null;
+  return typeof result.stdout === "string" ? result.stdout : null;
+}
+
+/** 从 release 列表里挑第一条合法 v* 非 draft release；没有则返回 null。 */
+function pickRsRelease(releases) {
+  if (!Array.isArray(releases)) return null;
+  // 响应是不可信数据：只读 tag_name 与 assets[].name，其余字段一概不碰。
+  // GitHub 列表按发布时间倒序，第一个匹配 v* 的非 draft 条目即最新。
+  // rs 仓库不发布 Go release，没有前缀混淆；被后端意外挪进 rs 的历史
+  // rs-v* 镜像 tag 也不以 "v" 开头，会被 startsWith 过滤掉。
+  const release = releases.find((r) => {
+    if (!r || r.draft !== false || typeof r.tag_name !== "string") return false;
+    if (!r.tag_name.startsWith(RS_TAG_PREFIX)) return false;
+    // 非法版本号直接跳过、继续找下一条：一条脏 tag 不该让整次解析失败
+    return validRsName(r.tag_name.slice(RS_TAG_PREFIX.length));
+  });
+  if (!release) return null;
+  return {
+    version: release.tag_name.slice(RS_TAG_PREFIX.length),
+    assets: normalizeRsAssets(release.assets),
+  };
+}
+
+/**
+ * 把「直连 + 镜像前缀」展开成去重后的尝试顺序：
+ * 用户配置包含直连（默认列表末尾的 ""）时先试直连一次，再按配置顺序试镜像；
+ * 显式只配了镜像时不会偷偷直连。REPLY9842_MIRROR 语义与下载完全一致。
+ */
+function rsDiscoveryUrls(baseUrl, prefixes) {
+  const list = Array.isArray(prefixes) ? prefixes : resolveMirrors();
+  const urls = [];
+  if (list.includes("")) urls.push(baseUrl);
+  for (const prefix of list) {
+    if (prefix === "") continue;
+    urls.push(`${prefix}${baseUrl}`);
+  }
+  if (urls.length === 0) urls.push(baseUrl);
+  return urls;
+}
+
+/** 解析 GitHub API 的 release 列表 JSON，成功返回 { version, assets }。 */
+async function fetchRsReleasesApi(fetchImpl, url) {
+  const res = await fetchImpl(url, {
+    headers: {
+      "User-Agent": `reply9842-npm/${PKG.version}`,
+      Accept: "application/vnd.github+json",
+    },
+    signal: AbortSignal.timeout(RS_API_TIMEOUT_MS),
+  });
+  if (!res || res.ok === false || (typeof res.status === "number" && res.status >= 400)) {
+    throw new Error(`HTTP ${res && res.status}`);
+  }
+  const releases = await res.json();
+  if (!Array.isArray(releases)) throw new Error("响应不是 release 列表");
+  const picked = pickRsRelease(releases);
+  if (!picked) throw new Error(`没有合法的 ${RS_TAG_PREFIX}* 非 draft release`);
+  return picked;
+}
+
+/** 从 Location / Atom 文本里取第一个合法的 releases/tag/v<version>。 */
+function rsTagVersionFromText(text) {
+  if (typeof text !== "string" || !text) return null;
+  const re = /releases\/tag\/(v[0-9A-Za-z.+_-]+)/g;
+  let m;
+  while ((m = re.exec(text))) {
+    const version = m[1].slice(RS_TAG_PREFIX.length);
+    if (validRsName(version)) return version;
+  }
+  return null;
+}
+
+/**
+ * /releases/latest 重定向发现：解析 Location 里的 /releases/tag/v<version>。
+ * 代理可能把 Location 改写成 `/#https://github.com/...` 这类怪形态，所以正则
+ * 在整个 Location 里找 tag 片段；找不到 tag（rs 全是 prerelease，GitHub 会
+ * 302 到 /releases）时返回 null，由调用方继续 Atom feed。
+ */
+async function fetchRsLatestRedirect(fetchImpl, url) {
+  const res = await fetchImpl(url, {
+    redirect: "manual",
+    headers: { "User-Agent": `reply9842-npm/${PKG.version}` },
+    signal: AbortSignal.timeout(RS_API_TIMEOUT_MS),
+  });
+  // redirect: "manual" 下 302 的 res.ok 是 false，不能按 ok 判失败：只有 4xx/5xx 才算错
+  const status = res && typeof res.status === "number" ? res.status : (res && res.ok === false ? 500 : 200);
+  if (!res || status >= 400) throw new Error(`HTTP ${res && res.status}`);
+  const location = res.headers && typeof res.headers.get === "function"
+    ? res.headers.get("location")
+    : null;
+  return rsTagVersionFromText(location);
+}
+
+/** Atom feed 发现：取第一个含合法 releases/tag/v<version> 链接的 <entry>。 */
+async function fetchRsAtomVersion(fetchImpl, url) {
+  const res = await fetchImpl(url, {
+    headers: {
+      "User-Agent": `reply9842-npm/${PKG.version}`,
+      Accept: "application/atom+xml, application/xml, text/xml",
+    },
+    signal: AbortSignal.timeout(RS_API_TIMEOUT_MS),
+  });
+  if (!res || res.ok === false || (typeof res.status === "number" && res.status >= 400)) {
+    throw new Error(`HTTP ${res && res.status}`);
+  }
+  const text = typeof res.text === "function" ? await res.text() : "";
+  if (typeof text !== "string" || !text.trim()) throw new Error("Atom 响应为空");
+  // 按 <entry> 分段而非全文找第一个：保证「首个 entry 优先」，脏 entry 不会
+  // 盖过后面的合法 entry。
+  const entries = text.split(/<entry(?:\s|>)/).slice(1);
+  const chunks = entries.length > 0 ? entries : [text];
+  for (const entry of chunks) {
+    const version = rsTagVersionFromText(entry);
+    if (version) return version;
+  }
+  throw new Error("Atom 响应里没有合法的 v* release 链接");
+}
+
+const RS_FALLBACK_WARNING_PREFIX = "reply9842: 无法获取 Rust 版的最新版本";
+
 /**
  * 解析 Rust 版版本号。
  *
- * 优先级：REPLY9842_RS_VERSION > rs/latest.json（1 小时 TTL）> GitHub Releases
- * 列表 > RS_DEFAULT_VERSION。版本来自公开 rs 仓库里 v* 前缀的 release；
- * 必须用列表接口而不是 /releases/latest：后者不返回 prerelease，而 rs 仓库
- * 的发布在 GitHub 上全是 prerelease。
+ * 优先级：REPLY9842_RS_VERSION > 本地缓存（1 小时 TTL，且版本 >= 内置兜底）>
+ * 版本发现回退链 > RS_DEFAULT_VERSION。发现回退链按顺序：
+ *   1. 本机 gh CLI（gh api ...，已登录时最快、不受 api.github.com 限流影响）
+ *   2. 直连 GitHub Releases API（v* 前缀非 draft，prerelease 允许）
+ *   3. 镜像前缀下的 GitHub Releases API（REPLY9842_MIRROR 语义与下载一致）
+ *   4. /releases/latest 重定向里的 /releases/tag/vX.Y.Z（直连 + 镜像）
+ *   5. releases.atom feed 第一个合法 v* tag（直连 + 镜像；rs 全是 prerelease，
+ *      /releases/latest 往往只 302 到 /releases，没有 tag）
  *
- * 前缀为 "v" 时该仓库的所有 release 都会匹配：rs 仓库只发布 Rust 版，不存在
- * Go release 混淆；历史镜像 tag（rs-v*）在 Go 仓库，且不以 "v" 开头（"rs-v0.2.4"
- * 的首字符是 r），会被 startsWith 自然过滤掉。
+ * 后两条只能确定版本号、拿不到资产列表，assets 置 null；ensureBinary/ensureRsGui
+ * 只在 Array.isArray(assets) && assets.length > 0 时做缺产物预检，不会误报。
  *
- * fetchImpl / now / cacheRoot 可注入，测试零网络。
+ * 缓存规则：
+ *  - 新鲜成功缓存（1 小时）且版本 >= RS_DEFAULT_VERSION：直接命中，零网络。
+ *  - 缓存版本落后于 RS_DEFAULT_VERSION：视为过期，立即尝试发现；全部失败时
+ *    抬到 RS_DEFAULT_VERSION 并写回缓存，绝不启动旧版二进制。
+ *  - 失败后写回的 checkedAt 只有 RS_FAILURE_TTL_MS（5 分钟）的保鲜期，下次
+ *    启动会重新尝试发现，而不是把旧缓存续成 1 小时「新鲜」。
  *
- * 失败不抛：退回缓存或默认版本，并通过返回值的 warning 字段让 main 打印
- * 一行可操作提示。静默钉死默认版本会让用户以为「最新版就是这样」。
+ * fetchImpl / ghRunner / now / cacheRoot / env 可注入，测试零网络、零真实 gh。
+ * 失败不抛：退回缓存或默认版本，并通过返回值 warning 让 main 打印提示。
  */
 async function resolveRsVersion({
   fetchImpl = globalThis.fetch,
+  ghRunner = defaultGhRunner,
   now = Date.now,
   cacheRoot: root = cacheRoot(),
+  env = process.env,
 } = {}) {
-  const fromEnv = normalizeRsVersion(process.env[RS_VERSION_ENV]);
+  const fromEnv = normalizeRsVersion(env && env[RS_VERSION_ENV]);
   if (validRsName(fromEnv)) {
     // assets 未知：环境变量只钉版本，不提供 Release 元数据
     return { version: fromEnv, assets: null, source: "env" };
@@ -374,80 +551,121 @@ async function resolveRsVersion({
   const file = rsLatestPath(root);
   const cached = await readRsCache(file);
   const nowMs = now();
-  // checkedAt 在未来（时钟回拨 / 缓存被改）视为过期：负年龄绝不能算新鲜
-  if (
-    cached &&
-    cached.checkedAt <= nowMs &&
-    nowMs - cached.checkedAt < RS_CACHE_TTL_MS
-  ) {
-    return cached;
+  // 落后于内置兜底版本的缓存视为过期：旧启动器可能把 v0.2.4 的 checkedAt
+  // 续成「新鲜」，新启动器若信它就会永远跳过版本发现、启动旧 GUI。
+  const cacheUsable = cached && compareRsVersions(cached.version, RS_DEFAULT_VERSION) >= 0;
+  if (cacheUsable) {
+    const ttl = cached.stale ? RS_FAILURE_TTL_MS : RS_CACHE_TTL_MS;
+    // checkedAt 在未来（时钟回拨 / 缓存被改）视为过期：负年龄绝不能算新鲜
+    if (cached.checkedAt <= nowMs && nowMs - cached.checkedAt < ttl) {
+      return cached;
+    }
   }
 
+  // 镜像配置可能非法（下载阶段会明确报错退出）：发现阶段不因此崩溃，退回直连
+  let prefixes;
   try {
-    // AbortSignal.timeout 连 body 一起管：json() 卡住同样会在 2 秒后中止
-    const res = await fetchImpl(RS_RELEASES_API, {
-      headers: {
-        "User-Agent": `reply9842-npm/${PKG.version}`,
-        Accept: "application/vnd.github+json",
-      },
-      signal: AbortSignal.timeout(RS_API_TIMEOUT_MS),
-    });
-    if (!res || res.ok === false || (typeof res.status === "number" && res.status >= 400)) {
-      throw new Error(`HTTP ${res && res.status}`);
-    }
+    prefixes = resolveMirrors(env);
+  } catch {
+    prefixes = [""];
+  }
 
-    // 响应是不可信数据：只读 tag_name 与 assets[].name，其余字段一概不碰。
-    // GitHub 列表按发布时间倒序，第一个匹配 v* 的非 draft 条目即最新。
-    // rs 仓库不发布 Go release，没有前缀混淆；被后端意外挪进 rs 的历史
-    // rs-v* 镜像 tag 也不以 "v" 开头，会被 startsWith 过滤掉。
-    const releases = await res.json();
-    if (!Array.isArray(releases)) throw new Error("响应不是 release 列表");
-    const release = releases.find((r) => {
-      if (!r || r.draft !== false || typeof r.tag_name !== "string") return false;
-      if (!r.tag_name.startsWith(RS_TAG_PREFIX)) return false;
-      // 非法版本号直接跳过、继续找下一条：一条脏 tag 不该让整次解析失败
-      return validRsName(r.tag_name.slice(RS_TAG_PREFIX.length));
-    }); // prerelease 允许
-    if (!release) throw new Error(`没有合法的 ${RS_TAG_PREFIX}* 非 draft release`);
-
-    const version = release.tag_name.slice(RS_TAG_PREFIX.length);
-
+  const errors = [];
+  const remember = (e) => { errors.push(e); };
+  const succeeded = async (version, assets, source) => {
     const fresh = {
       version,
-      assets: normalizeRsAssets(release.assets),
+      assets: assets == null ? [] : assets,
       checkedAt: now(),
-      source: "github",
+      source,
+      stale: false,
     };
     await writeRsCache(file, fresh);
-    return fresh;
-  } catch (e) {
-    // 刷新失败不能让 Rust 通道不可用：国内 api.github.com 常被墙，过期缓存也比没有强
-    if (cached) {
-      // 把 checkedAt 推到当前时间：失败结果也缓存一个 TTL，避免每次启动
-      // 都白等 2 秒；version/assets/source 语义保持不变。
-      const stale = { ...cached, checkedAt: now() };
-      await writeRsCache(file, stale);
-      return {
-        ...stale,
-        warning: `reply9842: 版本发现失败，沿用缓存 v${cached.version}（可能不是最新）。`,
-      };
-    }
+    return { ...fresh, assets };
+  };
 
-    const fallback = {
-      version: RS_DEFAULT_VERSION,
-      assets: [],
-      checkedAt: now(),
-      source: "fallback",
-    };
-    // 把 fallback 也写进缓存，避免每次启动都白等 2 秒；下次成功刷新会覆盖
-    await writeRsCache(file, fallback);
+  // 1. 本机 gh CLI：跳过网络限流，gh 自己处理认证；缺失或失败静默继续
+  try {
+    const text = ghOutputText(ghRunner(RS_GH_ARGS));
+    if (text && text.trim()) {
+      let releases;
+      try {
+        releases = JSON.parse(text);
+      } catch {
+        releases = null;
+      }
+      const picked = pickRsRelease(releases);
+      if (picked) return await succeeded(picked.version, picked.assets, "github");
+    }
+  } catch (e) {
+    remember(e);
+  }
+
+  // 2/3. GitHub Releases API：直连一次，再按镜像前缀顺序尝试
+  for (const url of rsDiscoveryUrls(RS_RELEASES_API, prefixes)) {
+    try {
+      const picked = await fetchRsReleasesApi(fetchImpl, url);
+      return await succeeded(picked.version, picked.assets, "github");
+    } catch (e) {
+      remember(e);
+    }
+  }
+
+  // 4. /releases/latest 重定向：Location 含 releases/tag/vX.Y.Z 时可用；
+  //    302 到 /releases 等无 tag 结果直接转入 Atom（不再浪费其余 latest 尝试）
+  let needAtom = false;
+  for (const url of rsDiscoveryUrls(RS_RELEASES_LATEST, prefixes)) {
+    try {
+      const version = await fetchRsLatestRedirect(fetchImpl, url);
+      if (version) return await succeeded(version, null, "latest");
+      needAtom = true;
+      break; // 有响应但没有 tag：rs 全是 prerelease，换镜像结局相同，直接 Atom
+    } catch (e) {
+      remember(e);
+    }
+  }
+
+  // 5. Atom feed：直连一次，再按镜像顺序；entries 里第一个合法 v* tag
+  if (needAtom || errors.length > 0) {
+    for (const url of rsDiscoveryUrls(RS_RELEASES_ATOM, prefixes)) {
+      try {
+        const version = await fetchRsAtomVersion(fetchImpl, url);
+        if (version) return await succeeded(version, null, "atom");
+      } catch (e) {
+        remember(e);
+      }
+    }
+  }
+
+  // 全部发现路径失败，走降级：只允许使用不落后于内置兜底的缓存
+  const lastError = errors.length > 0 ? errors[errors.length - 1] : new Error("版本发现失败");
+  if (cacheUsable) {
+    // 失败结果只缓存 RS_FAILURE_TTL_MS：既避免每次启动都白等超时，又让下次
+    // 启动在几分钟后重新尝试发现；version/assets/source 语义保持不变。
+    const stale = { ...cached, checkedAt: now(), stale: true };
+    await writeRsCache(file, stale);
     return {
-      ...fallback,
-      warning:
-        `reply9842: 无法获取 Rust 版的最新版本（${errorReason(e)}），` +
-        `本次使用默认 v${RS_DEFAULT_VERSION}；可用 ${RS_VERSION_ENV} 指定。`,
+      ...stale,
+      warning: `reply9842: 版本发现失败，沿用缓存 v${cached.version}（可能不是最新）。`,
     };
   }
+
+  const fallback = {
+    version: RS_DEFAULT_VERSION,
+    assets: [],
+    checkedAt: now(),
+    source: "fallback",
+    stale: true,
+  };
+  // 旧缓存（如 v0.2.4）直接忽略并覆盖为内置兜底；fallback 也写缓存，避免
+  // 每次启动都重复等待整条发现链，下次成功刷新会覆盖。
+  await writeRsCache(file, fallback);
+  return {
+    ...fallback,
+    warning:
+      `${RS_FALLBACK_WARNING_PREFIX}（${errorReason(lastError)}），` +
+      `本次使用默认 v${RS_DEFAULT_VERSION}；可用 ${RS_VERSION_ENV} 指定。`,
+  };
 }
 
 /**
@@ -879,7 +1097,7 @@ function usage(kind, channel = "rs") {
     "",
     "Rust 通道（默认）:",
     `  仓库: https://github.com/${RS_RELEASE_REPO}（公开仓库，tag 为 ${RS_TAG_PREFIX}<版本>）`,
-    `  版本来源: ${RS_VERSION_ENV} > 本地缓存（1 小时）> GitHub Releases 列表 > ${RS_DEFAULT_VERSION}`,
+    `  版本来源: ${RS_VERSION_ENV} > 本地缓存（1 小时）> gh CLI > GitHub Releases API（直连优先，再走镜像）> releases/latest 重定向 / Atom feed > ${RS_DEFAULT_VERSION}`,
     `  缓存路径: ${path.join(cacheRoot(), "rs", "<版本>")}`,
     "  GUI: 以 zip 分发（macOS 为 reply9842.app，Windows 为 reply9842.exe），",
     "       下载解压后直接启动；仅 darwin-arm64 / windows-amd64 可用，且不接受额外参数。",
@@ -1230,13 +1448,20 @@ if (invokedAsEntry()) {
 module.exports = {
   CHANNEL_ENV,
   GUI_DRY_RUN_ENV,
+  RS_API_TIMEOUT_MS,
+  RS_CACHE_TTL_MS,
   RS_DEFAULT_VERSION,
+  RS_FAILURE_TTL_MS,
+  RS_GH_ARGS,
+  RS_GH_TIMEOUT_MS,
   RS_GUI_ASSET,
   RS_GUI_ASSET_WINDOWS,
   RS_GUI_BUNDLE,
   RS_GUI_EXE,
-  RS_RELEASE_REPO,
   RS_RELEASES_API,
+  RS_RELEASES_ATOM,
+  RS_RELEASES_LATEST,
+  RS_RELEASE_REPO,
   RS_TAG_PREFIX,
   RS_VERSION_ENV,
   artifactName,
@@ -1244,6 +1469,7 @@ module.exports = {
   binaryVersion,
   cacheRoot,
   checksumsUrl,
+  compareRsVersions,
   defaultKind,
   ensureBinary,
   ensureExecutable,
@@ -1258,6 +1484,7 @@ module.exports = {
   releaseUrl,
   resolveKind,
   resolveRsVersion,
+  rsDiscoveryUrls,
   rsDownloadFailed,
   rsGuiAppPath,
   rsGuiAsset,
