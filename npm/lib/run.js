@@ -72,7 +72,7 @@ const CHANNEL_ENV = "REPLY9842_CHANNEL";
 // 这条路径会长期生效，所以必须与 rs 仓库上真实存在的 v<version> 对齐
 // （当前对应 rs 仓库的 v0.2.14），并随版本一起往前推——钉在旧版会让用户
 // 永远跑不到新二进制。
-const RS_DEFAULT_VERSION = "0.2.14";
+const RS_DEFAULT_VERSION = "0.2.15";
 const RS_CACHE_TTL_MS = 60 * 60 * 1000;
 // 失败后写回的缓存只保活很短时间：既避免每次启动都白等超时，又不会像
 // 旧实现那样把旧缓存续成 1 小时「新鲜」，让新启动器一直跳过版本发现。
@@ -1075,16 +1075,62 @@ async function pathExists(target) {
   }
 }
 
-/** Registers the Windows application: Start Menu shortcut + App Paths. */
+/** UTF-16LE base64 for powershell.exe -EncodedCommand (avoids quoting problems). */
+function psEncodedCommand(script) {
+  return Buffer.from(script, "utf16le").toString("base64");
+}
+
+/** The Apps & Features uninstall command for a fixed Windows install. */
+function windowsUninstallCommand(installedRoot, env = process.env) {
+  const appdata = env.APPDATA ||
+    path.join(env.USERPROFILE || os.homedir(), "AppData", "Roaming");
+  const lnk = path.join(appdata, "Microsoft", "Windows", "Start Menu", "Programs", `${RS_APP_DIR_NAME}.lnk`);
+  const script =
+    "$ErrorActionPreference='SilentlyContinue'; " +
+    `Get-Process -Name '${RS_APP_DIR_NAME}' | Stop-Process -Force; ` +
+    "Start-Sleep -Milliseconds 300; " +
+    `Remove-Item -LiteralPath '${psSingleQuote(installedRoot)}' -Recurse -Force; ` +
+    `Remove-Item -LiteralPath '${psSingleQuote(lnk)}' -Force; ` +
+    "Remove-Item -Path 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\App Paths\\reply9842.exe' -Recurse -Force; " +
+    "Remove-Item -Path 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\com.jixoai.reply9842' -Recurse -Force";
+  return `powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand ${psEncodedCommand(script)}`;
+}
+
+/** Updates an existing launch-at-login value to point at the fixed install. */
+async function syncWindowsRunLoginItem(installedRoot, options = {}) {
+  const env = options.env || process.env;
+  const run = options.run || runCommand;
+  const exe = path.join(installedRoot, RS_GUI_EXE);
+  const runKey = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+  let existing = "";
+  try {
+    const result = await run("reg", ["query", runKey, "/v", "com.jixoai.reply9842"]);
+    existing = typeof result === "string" ? result : (result && (result.stdout || "")) || "";
+  } catch {
+    return; // no login item configured (or reg unavailable)
+  }
+  if (!existing) return;
+  if (existing.toLowerCase().includes(exe.toLowerCase())) return;
+  try {
+    await run("reg", ["add", runKey, "/v", "com.jixoai.reply9842", "/t", "REG_SZ", "/d", `"${exe}"`, "/f"]);
+  } catch {
+    // Best effort: the app's own registration will correct it on next launch.
+  }
+}
+
+/** Registers the Windows application: Start Menu shortcut + App Paths +
+ *  Apps & Features uninstall entry (+ updates launch-at-login if present). */
 async function registerWindowsApp(installedRoot, options = {}) {
   const env = options.env || process.env;
   const run = options.run || runCommand;
-  const startMenu = env.APPDATA
-    ? path.join(env.APPDATA, "Microsoft", "Windows", "Start Menu", "Programs")
-    : path.join(os.homedir(), "AppData", "Roaming", "Microsoft", "Windows", "Start Menu", "Programs");
+  const appdata = env.APPDATA ||
+    path.join(env.USERPROFILE || os.homedir(), "AppData", "Roaming");
+  const startMenu = path.join(appdata, "Microsoft", "Windows", "Start Menu", "Programs");
   const lnk = path.join(startMenu, `${RS_APP_DIR_NAME}.lnk`);
   const exe = path.join(installedRoot, RS_GUI_EXE);
   const icon = path.join(installedRoot, "nsh", "icon.ico");
+  const manifest = await readRsAppManifest(installedRoot, "win32");
+  const version = manifest && typeof manifest.version === "string" ? manifest.version : "";
   await fs.promises.mkdir(startMenu, { recursive: true });
   const script =
     "$ws = New-Object -ComObject WScript.Shell; " +
@@ -1114,6 +1160,59 @@ async function registerWindowsApp(installedRoot, options = {}) {
         `  手动运行：${exe}`,
     );
   }
+  // Apps & Features (Settings → Installed apps): fixed uninstall command that
+  // also removes the shortcut, App Paths key and this registration entry.
+  const uninstallKey =
+    "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\com.jixoai.reply9842";
+  const displayIcon = (await pathExists(icon)) ? `${icon},0` : exe;
+  const entries = [
+    ["DisplayName", "reply9842"],
+    ["DisplayVersion", version],
+    ["Publisher", "jixoai"],
+    ["InstallLocation", installedRoot],
+    ["DisplayIcon", displayIcon],
+    ["UninstallString", windowsUninstallCommand(installedRoot, env)],
+    ["NoModify", "1", "REG_DWORD"],
+    ["NoRepair", "1", "REG_DWORD"],
+  ];
+  try {
+    for (const [name, value, type = "REG_SZ"] of entries) {
+      await run("reg", ["add", uninstallKey, "/v", name, "/t", type, "/d", value, "/f"]);
+    }
+  } catch (e) {
+    throw cliError(
+      `reply9842 已安装到 ${installedRoot}，但注册“已安装的应用”卸载项失败：${errorReason(e)}`,
+    );
+  }
+  await syncWindowsRunLoginItem(installedRoot, options);
+}
+
+/** Removes outdated versioned GUI cache trees after a fixed-path install. */
+async function cleanupLegacyRsInstalls(options = {}) {
+  const platform = options.platform || process.platform;
+  const root = options.cacheRoot || cacheRoot();
+  const env = options.env || process.env;
+  const base = platform === "win32"
+    ? path.join(env.LOCALAPPDATA || path.join(env.USERPROFILE || os.homedir(), "AppData", "Local"), RS_APP_DIR_NAME)
+    : path.join(env.XDG_CACHE_HOME || path.join(env.HOME || os.homedir(), ".cache"), RS_APP_DIR_NAME);
+  const roots = new Set([path.join(base, "rs"), path.join(root, "rs")]);
+  for (const rs of roots) {
+    let versions;
+    try {
+      versions = await fs.promises.readdir(rs, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const entry of versions) {
+      if (!entry.isDirectory()) continue;
+      const gui = path.join(rs, entry.name, "gui");
+      try {
+        await fs.promises.rm(gui, { recursive: true, force: true });
+      } catch {
+        // Windows may still hold the old executable while it exits; retry next launch.
+      }
+    }
+  }
 }
 
 /**
@@ -1128,26 +1227,62 @@ async function stopRunningGuiForUpgrade(installedTarget, options = {}) {
   const run = options.run || runCommand;
   const sleep = options.sleep || ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
   if (platform === "darwin") {
+    // Quit through Launch Services first (the normal, clean exit path), then
+    // wait until no packaged executable remains — including a legacy versioned
+    // install (`.../rs/<version>/gui/reply9842.app`) left running by an old
+    // launcher.
     try {
       await run("osascript", [
         "-e",
         'if application id "com.jixoai.reply9842" is running then tell application id "com.jixoai.reply9842" to quit',
       ]);
     } catch {
-      return; // no accessibility for the script, or app not scriptable: continue
+      // no accessibility for the script, or app not scriptable: kill below
     }
+    const executableNeedle = path.join("Contents", "MacOS", "reply9842");
     for (let i = 0; i < 50; i++) {
       try {
-        await run("pgrep", ["-f", path.join(installedTarget, "Contents", "MacOS", "reply9842")]);
+        await run("pgrep", ["-f", executableNeedle]);
       } catch {
-        return; // pgrep found nothing: old process exited
+        return; // pgrep found nothing: no running copy remains
       }
       await sleep(100);
     }
-    throw cliError(
-      "reply9842 仍在运行，无法安全升级安装。\n" +
-        "  请先退出应用（菜单栏 → 退出）后重新运行 npx reply9842。",
-    );
+    // A stubborn tray-only process: terminate it directly (only packaged
+    // copies match this executable path).
+    try {
+      await run("pkill", ["-TERM", "-f", executableNeedle]);
+    } catch {
+      // already gone
+    }
+    for (let i = 0; i < 25; i++) {
+      try {
+        await run("pgrep", ["-f", executableNeedle]);
+      } catch {
+        return;
+      }
+      await sleep(100);
+    }
+    try {
+      await run("pkill", ["-KILL", "-f", executableNeedle]);
+    } catch {
+      // already gone
+    }
+    await sleep(300);
+    let stillRunning = false;
+    try {
+      await run("pgrep", ["-f", executableNeedle]);
+      stillRunning = true;
+    } catch {
+      stillRunning = false;
+    }
+    if (stillRunning) {
+      throw cliError(
+        "reply9842 仍在运行，无法安全升级安装。\n" +
+          "  请先退出应用（菜单栏 → 退出）后重新运行 npx reply9842。",
+      );
+    }
+    return;
   }
   if (platform === "win32") {
     // Ask the app's windows to close, then force-end the tray process: the
@@ -1207,6 +1342,10 @@ async function installRsGui(payloadPath, version, options = {}) {
       compareAppVersions(installedManifest.version, sourceManifest.version) >= 0 &&
       await pathExists(installedExe)
     ) {
+      // A fixed copy is already current. Still stop any legacy copy running
+      // from an old versioned path so it cannot hold port 18901.
+      await stopRunningGuiForUpgrade(target, options).catch(() => {});
+      await cleanupLegacyRsInstalls(options).catch(() => {});
       return target;
     }
 
@@ -1264,6 +1403,7 @@ async function installRsGui(payloadPath, version, options = {}) {
       await fs.promises.rm(stage, { recursive: true, force: true }).catch(() => {});
     }
     log(`  已安装到 ${target}\n`);
+    await cleanupLegacyRsInstalls(options).catch(() => {});
     return target;
   }
 
@@ -1285,7 +1425,9 @@ async function installRsGui(payloadPath, version, options = {}) {
     compareAppVersions(installedManifest.version, sourceManifest.version) >= 0 &&
     await pathExists(target)
   ) {
+    await stopRunningGuiForUpgrade(installedRoot, options).catch(() => {});
     await registerWindowsApp(installedRoot, options);
+    await cleanupLegacyRsInstalls(options).catch(() => {});
     return target;
   }
 
@@ -1322,6 +1464,7 @@ async function installRsGui(payloadPath, version, options = {}) {
   }
   await registerWindowsApp(installedRoot, options);
   log(`  已安装到 ${target}\n`);
+  await cleanupLegacyRsInstalls(options).catch(() => {});
   return target;
 }
 
@@ -1840,4 +1983,8 @@ module.exports = {
   rsMissingArtifact,
   runCommand,
   usage,
+  registerWindowsApp,
+  windowsUninstallCommand,
+  syncWindowsRunLoginItem,
+  cleanupLegacyRsInstalls,
 };
