@@ -70,9 +70,9 @@ const RS_VERSION_ENV = "REPLY9842_RS_VERSION";
 const CHANNEL_ENV = "REPLY9842_CHANNEL";
 // 兜底版本：GitHub API 不可达且无本地缓存时用它。国内 api.github.com 常被墙，
 // 这条路径会长期生效，所以必须与 rs 仓库上真实存在的 v<version> 对齐
-// （当前对应 rs 仓库的 v0.2.12），并随版本一起往前推——钉在旧版会让用户
+// （当前对应 rs 仓库的 v0.2.14），并随版本一起往前推——钉在旧版会让用户
 // 永远跑不到新二进制。
-const RS_DEFAULT_VERSION = "0.2.12";
+const RS_DEFAULT_VERSION = "0.2.14";
 const RS_CACHE_TTL_MS = 60 * 60 * 1000;
 // 失败后写回的缓存只保活很短时间：既避免每次启动都白等超时，又不会像
 // 旧实现那样把旧缓存续成 1 小时「新鲜」，让新启动器一直跳过版本发现。
@@ -987,6 +987,344 @@ function envFlag(name) {
   return value != null && /^(?:1|true|yes|on)$/i.test(String(value).trim());
 }
 
+// ---- OS application installation ----
+//
+// npx reply9842 installs the GUI as a native application at a fixed,
+// versionless path and launches that installed copy:
+//   macOS   /Applications/reply9842.app
+//   Windows %LOCALAPPDATA%\Programs\reply9842\reply9842.exe
+// A versioned cache path was wrong for two reasons: macOS Launch Services
+// treats a new bundle path as a different app, so an upgrade could leave the
+// old process holding port 18901; and the NSH updater replaces the installed
+// app in place, so it must run from the path it updates. The download cache
+// remains versioned under cacheRoot, but the installed application never is.
+
+const RS_APP_DIR_NAME = "reply9842";
+
+function rsInstallBase(options = {}) {
+  const platform = options.platform || process.platform;
+  if (platform === "darwin") {
+    const env = options.env || process.env;
+    return options.applicationsDir || env.REPLY9842_APPLICATIONS_DIR || "/Applications";
+  }
+  const env = options.env || process.env;
+  const local = env.LOCALAPPDATA ||
+    path.join(env.USERPROFILE || os.homedir(), "AppData", "Local");
+  return path.join(local, "Programs");
+}
+
+/** The fixed versionless installation path for the GUI. */
+function rsInstalledAppPath(options = {}) {
+  const platform = options.platform || process.platform;
+  const base = rsInstallBase(options);
+  if (platform === "darwin") return path.join(base, RS_GUI_BUNDLE);
+  return path.join(base, RS_APP_DIR_NAME, RS_GUI_EXE);
+}
+
+/** The installed application root directory (the .app on macOS, the program folder on Windows). */
+function rsInstalledRoot(options = {}) {
+  const platform = options.platform || process.platform;
+  const target = rsInstalledAppPath(options);
+  if (platform === "darwin") return target;
+  return path.dirname(target);
+}
+
+/** Reads the packaged `nsh/app.json` (id + version) under a bundle/program root. */
+async function readRsAppManifest(root, platform = process.platform) {
+  const resources = platform === "darwin"
+    ? path.join(root, "Contents", "Resources", "nsh")
+    : path.join(root, "nsh");
+  try {
+    const raw = await fs.promises.readFile(path.join(resources, "app.json"), "utf8");
+    const info = JSON.parse(raw);
+    return info && typeof info === "object" ? info : null;
+  } catch {
+    return null;
+  }
+}
+
+function compareAppVersions(a, b) {
+  return compareRsVersions(a, b);
+}
+
+async function copyAppTree(source, dest) {
+  await fs.promises.rm(dest, { recursive: true, force: true });
+  await fs.promises.mkdir(path.dirname(dest), { recursive: true });
+  await fs.promises.cp(source, dest, {
+    recursive: true,
+    force: true,
+    preserveTimestamps: true,
+    verbatimSymlinks: true,
+  });
+  // Keep the launchable executable runnable even if an archive's mode was
+  // stripped by a transport step.
+  const macExe = path.join(dest, "Contents", "MacOS", "reply9842");
+  try {
+    await fs.promises.chmod(macExe, 0o755);
+  } catch {
+    // Not a macOS bundle (Windows tree); the .exe needs no mode bit.
+  }
+}
+
+async function pathExists(target) {
+  try {
+    await fs.promises.stat(target);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Registers the Windows application: Start Menu shortcut + App Paths. */
+async function registerWindowsApp(installedRoot, options = {}) {
+  const env = options.env || process.env;
+  const run = options.run || runCommand;
+  const startMenu = env.APPDATA
+    ? path.join(env.APPDATA, "Microsoft", "Windows", "Start Menu", "Programs")
+    : path.join(os.homedir(), "AppData", "Roaming", "Microsoft", "Windows", "Start Menu", "Programs");
+  const lnk = path.join(startMenu, `${RS_APP_DIR_NAME}.lnk`);
+  const exe = path.join(installedRoot, RS_GUI_EXE);
+  const icon = path.join(installedRoot, "nsh", "icon.ico");
+  await fs.promises.mkdir(startMenu, { recursive: true });
+  const script =
+    "$ws = New-Object -ComObject WScript.Shell; " +
+    `$s = $ws.CreateShortcut('${psSingleQuote(lnk)}'); ` +
+    `$s.TargetPath = '${psSingleQuote(exe)}'; ` +
+    `$s.WorkingDirectory = '${psSingleQuote(installedRoot)}'; ` +
+    (await pathExists(icon) ? `$s.IconLocation = '${psSingleQuote(icon)},0'; ` : "") +
+    "$s.Description = 'reply9842'; " +
+    "$s.Save()";
+  try {
+    await run("powershell", ["-NoProfile", "-NonInteractive", "-Command", script]);
+  } catch (e) {
+    throw cliError(
+      `reply9842 已安装到 ${installedRoot}，但注册开始菜单快捷方式失败：${errorReason(e)}\n` +
+        `  手动创建快捷方式指向：${exe}`,
+    );
+  }
+  // App Paths lets Win+R / ShellExecute("reply9842.exe") find the installed app
+  // without adding the program directory to PATH.
+  const appPathsKey = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\App Paths\\reply9842.exe";
+  try {
+    await run("reg", ["add", appPathsKey, "/ve", "/t", "REG_SZ", "/d", exe, "/f"]);
+    await run("reg", ["add", appPathsKey, "/v", "Path", "/t", "REG_SZ", "/d", installedRoot, "/f"]);
+  } catch (e) {
+    throw cliError(
+      `reply9842 已安装到 ${installedRoot}，但注册应用路径失败：${errorReason(e)}\n` +
+        `  手动运行：${exe}`,
+    );
+  }
+}
+
+/**
+ * Best-effort quit of a running installed GUI before an in-place upgrade.
+ * macOS asks the app by bundle id (Launch Services will otherwise activate
+ * the old running process after Contents changed); Windows closes the
+ * process named reply9842.exe. A failure or timeout is ignored: the swap
+ * below still reports the real failure if the old process holds files.
+ */
+async function stopRunningGuiForUpgrade(installedTarget, options = {}) {
+  const platform = options.platform || process.platform;
+  const run = options.run || runCommand;
+  const sleep = options.sleep || ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
+  if (platform === "darwin") {
+    try {
+      await run("osascript", [
+        "-e",
+        'if application id "com.jixoai.reply9842" is running then tell application id "com.jixoai.reply9842" to quit',
+      ]);
+    } catch {
+      return; // no accessibility for the script, or app not scriptable: continue
+    }
+    for (let i = 0; i < 50; i++) {
+      try {
+        await run("pgrep", ["-f", path.join(installedTarget, "Contents", "MacOS", "reply9842")]);
+      } catch {
+        return; // pgrep found nothing: old process exited
+      }
+      await sleep(100);
+    }
+    throw cliError(
+      "reply9842 仍在运行，无法安全升级安装。\n" +
+        "  请先退出应用（菜单栏 → 退出）后重新运行 npx reply9842。",
+    );
+  }
+  if (platform === "win32") {
+    // Ask the app's windows to close, then force-end the tray process: the
+    // GUI keeps running with no window (`quitMode: "explicit"`), so a
+    // graceful window close alone would leave reply9842.exe holding the old
+    // directory and the fixed port.
+    try {
+      await run("taskkill", ["/IM", RS_GUI_EXE]);
+    } catch {
+      // no running process or taskkill unavailable
+    }
+    await sleep(500);
+    try {
+      await run("taskkill", ["/IM", RS_GUI_EXE, "/F"]);
+    } catch {
+      // already exited
+    }
+    await sleep(200);
+  }
+}
+
+/**
+ * Installs a downloaded GUI payload at the fixed OS path and returns the
+ * launchable installed path. Existing installs are upgraded in place; the
+ * target path never contains a version segment.
+ *
+ * `payloadPath` is what `ensureRsGui` returned (the .app on macOS, the exe on
+ * Windows). `options` injects platform/arch/dirs/run for tests.
+ */
+async function installRsGui(payloadPath, version, options = {}) {
+  const platform = options.platform || process.platform;
+  const dryRun = options.dryRun !== undefined
+    ? Boolean(options.dryRun)
+    : envFlag(GUI_DRY_RUN_ENV);
+  const log = options.log || ((line) => process.stderr.write(line));
+  const target = rsInstalledAppPath(options);
+  if (dryRun) {
+    log(`reply9842: [dry-run] 将安装到 ${target}（来源 ${payloadPath}）\n`);
+    return target;
+  }
+
+  if (platform === "darwin") {
+    const source = payloadPath;
+    const st = await fs.promises.stat(source).catch(() => null);
+    if (!st || !st.isDirectory()) {
+      throw cliError(`GUI 产物不是可安装的 .app 目录：${source}`);
+    }
+    const sourceManifest = await readRsAppManifest(source, platform);
+    const installedManifest = await readRsAppManifest(target, platform);
+    const installedExe = path.join(target, "Contents", "MacOS", "reply9842");
+    const sameAppId = installedManifest && sourceManifest &&
+      installedManifest.id === sourceManifest.id;
+    if (
+      sameAppId &&
+      installedManifest.version &&
+      sourceManifest.version &&
+      compareAppVersions(installedManifest.version, sourceManifest.version) >= 0 &&
+      await pathExists(installedExe)
+    ) {
+      return target;
+    }
+
+    await stopRunningGuiForUpgrade(target, options);
+
+    const parent = path.dirname(target);
+    try {
+      await fs.promises.mkdir(parent, { recursive: true });
+    } catch (e) {
+      throw cliError(
+        `无法写入应用目录 ${parent}（${errorReason(e)}）。\n` +
+          `  macOS 需要管理员权限才能安装到 ${target}；请以管理员账户运行，或手动复制 .app 到 ${target}。`,
+      );
+    }
+    const stamp = `${process.pid}-${Date.now()}`;
+    const stage = path.join(parent, `.${path.basename(target)}.install-${stamp}`);
+    try {
+      await copyAppTree(source, stage);
+    } catch (e) {
+      throw cliError(
+        `无法把 GUI 安装到 ${target}（${errorReason(e)}）。\n` +
+          `  请检查 ${parent} 的写权限后重试。`,
+      );
+    }
+    try {
+      const existing = await fs.promises.stat(target).catch(() => null);
+      if (!existing) {
+        await fs.promises.rename(stage, target);
+      } else if (existing.isDirectory()) {
+        // Swap Contents, keeping the .app directory inode: Dock pins and
+        // Launch Services identify the bundle by its path, and the NSH
+        // updater itself swaps Contents for the same reason.
+        const oldContents = path.join(target, "Contents");
+        const newContents = path.join(stage, "Contents");
+        const backup = path.join(parent, `.${path.basename(target)}.old-${stamp}`);
+        await fs.promises.rename(oldContents, backup);
+        try {
+          await fs.promises.rename(newContents, oldContents);
+        } catch (e) {
+          await fs.promises.rename(backup, oldContents).catch(() => {});
+          throw e;
+        }
+        await fs.promises.rm(backup, { recursive: true, force: true }).catch(() => {});
+      } else {
+        // A file or symlink left at the app path: move it aside, install, clean.
+        const backup = path.join(parent, `.${path.basename(target)}.old-${stamp}`);
+        await fs.promises.rename(target, backup);
+        await fs.promises.rename(stage, target).catch(async (e) => {
+          await fs.promises.rename(backup, target).catch(() => {});
+          throw e;
+        });
+        await fs.promises.rm(backup, { recursive: true, force: true }).catch(() => {});
+      }
+    } finally {
+      await fs.promises.rm(stage, { recursive: true, force: true }).catch(() => {});
+    }
+    log(`  已安装到 ${target}\n`);
+    return target;
+  }
+
+  // Windows (or injected win32): layout is <root>/reply9842.exe + <root>/nsh.
+  const sourceRoot = path.dirname(payloadPath);
+  const st = await fs.promises.stat(payloadPath).catch(() => null);
+  if (!st || !st.isFile()) {
+    throw cliError(`GUI 产物不是可安装的可执行文件：${payloadPath}`);
+  }
+  const sourceManifest = await readRsAppManifest(sourceRoot, platform);
+  const installedRoot = path.dirname(target);
+  const installedManifest = await readRsAppManifest(installedRoot, platform);
+  const sameAppId = installedManifest && sourceManifest &&
+    installedManifest.id === sourceManifest.id;
+  if (
+    sameAppId &&
+    installedManifest.version &&
+    sourceManifest.version &&
+    compareAppVersions(installedManifest.version, sourceManifest.version) >= 0 &&
+    await pathExists(target)
+  ) {
+    await registerWindowsApp(installedRoot, options);
+    return target;
+  }
+
+  await stopRunningGuiForUpgrade(installedRoot, options);
+
+  await fs.promises.mkdir(path.dirname(installedRoot), { recursive: true });
+  const stamp = `${process.pid}-${Date.now()}`;
+  const stage = path.join(path.dirname(installedRoot), `.${path.basename(installedRoot)}.install-${stamp}`);
+  await copyAppTree(sourceRoot, stage);
+  try {
+    const existing = await pathExists(installedRoot);
+    if (!existing) {
+      await fs.promises.rename(stage, installedRoot);
+    } else {
+      const backup = path.join(path.dirname(installedRoot), `.${path.basename(installedRoot)}.old-${stamp}`);
+      try {
+        await fs.promises.rename(installedRoot, backup);
+      } catch (e) {
+        throw cliError(
+          `无法更新 ${installedRoot}：应用可能正在运行（${errorReason(e)}）。\n` +
+            `  请退出 reply9842 后重新运行 npx reply9842。`,
+        );
+      }
+      try {
+        await fs.promises.rename(stage, installedRoot);
+      } catch (e) {
+        await fs.promises.rename(backup, installedRoot).catch(() => {});
+        throw cliError(`安装到 ${installedRoot} 失败：${errorReason(e)}`);
+      }
+      await fs.promises.rm(backup, { recursive: true, force: true }).catch(() => {});
+    }
+  } finally {
+    await fs.promises.rm(stage, { recursive: true, force: true }).catch(() => {});
+  }
+  await registerWindowsApp(installedRoot, options);
+  log(`  已安装到 ${target}\n`);
+  return target;
+}
+
 /**
  * 打开 Rust GUI。
  *
@@ -1100,7 +1438,9 @@ function usage(kind, channel = "rs") {
     `  版本来源: ${RS_VERSION_ENV} > 本地缓存（1 小时）> gh CLI > GitHub Releases API（直连优先，再走镜像）> releases/latest 重定向 / Atom feed > ${RS_DEFAULT_VERSION}`,
     `  缓存路径: ${path.join(cacheRoot(), "rs", "<版本>")}`,
     "  GUI: 以 zip 分发（macOS 为 reply9842.app，Windows 为 reply9842.exe），",
-    "       下载解压后直接启动；仅 darwin-arm64 / windows-amd64 可用，且不接受额外参数。",
+    "       下载后安装到固定系统路径再启动：macOS /Applications/reply9842.app，",
+    "       Windows %LOCALAPPDATA%\\Programs\\reply9842\\reply9842.exe（并注册开始菜单与 App Paths）；",
+    "       仅 darwin-arm64 / windows-amd64 可用，且不接受额外参数。",
     "",
     "Go 通道（--go）:",
     `  仓库: https://github.com/${REPO}`,
@@ -1367,9 +1707,10 @@ async function main(argv = process.argv.slice(2)) {
   // GUI 内部会启动 r9842-client kernel，所以这里只起一个进程。
   if (channel === "rs" && kind === "gui") {
     try {
-      const appPath = await ensureRsGui(version, {
+      const payloadPath = await ensureRsGui(version, {
         assets: rsInfo ? rsInfo.assets : null,
       });
+      const appPath = await installRsGui(payloadPath, version);
       await launchRsGui(appPath);
     } catch (e) {
       process.stderr.write(
@@ -1478,6 +1819,7 @@ module.exports = {
   findRsGuiExe,
   goarch,
   goos,
+  installRsGui,
   launchRsGui,
   main,
   parseArgs,
@@ -1491,6 +1833,9 @@ module.exports = {
   rsGuiDir,
   rsGuiUnsupportedMessage,
   rsGuiZipPath,
+  rsInstallBase,
+  rsInstalledAppPath,
+  rsInstalledRoot,
   rsLatestPath,
   rsMissingArtifact,
   runCommand,

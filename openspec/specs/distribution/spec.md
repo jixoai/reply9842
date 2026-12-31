@@ -29,6 +29,20 @@ Makefile 的 `CLI_TARGETS` / `GUI_TARGETS` 与 `.github/workflows/release.yml` �
 - **WHEN** 在 Linux 上请求 GUI 产物
 - **THEN** 不构建、不下载，npm 侧给出人话提示（GUI 只提供 macOS 与 Windows）
 
+### Requirement: npx reply9842 将 GUI 安装为固定路径操作系统应用
+
+`npx reply9842`（Rust GUI 形态）SHALL 将下载并解压的 GUI 安装到不含版本号的固定系统路径后再启动：macOS `/Applications/reply9842.app`（原地替换 `Contents` 以保留 `.app` 目录身份，同版本或旧版 payload 不降级），Windows `%LOCALAPPDATA%\Programs\reply9842\reply9842.exe`（注册开始菜单快捷方式与 `HKCU\Software\Microsoft\Windows\CurrentVersion\App Paths\reply9842.exe`）。下载缓存仍可按版本隔离，但已安装应用的路径 MUST NOT 含版本号，升级 SHALL 原地替换，供 NSH updater 与单实例端口稳定使用。
+
+落地证据：`npm/lib/run.js` 的 `rsInstallBase` / `rsInstalledAppPath` / `installRsGui` / `registerWindowsApp`、`npm/test/rs.test.js`（固定路径、升级原地替换、不降级、Windows 注册、dry-run 用例）。
+
+#### Scenario: macOS 首次运行与升级
+- **GIVEN** 首次运行 `npx reply9842`
+- **THEN** GUI 安装到 `/Applications/reply9842.app` 并从该路径启动；新版本再次运行原地替换 `Contents`，不出现版本化安装路径
+
+#### Scenario: Windows 注册为系统应用
+- **GIVEN** 在 Windows 上运行 `npx reply9842`
+- **THEN** 安装到 `%LOCALAPPDATA%\Programs\reply9842`，开始菜单快捷方式与 App Paths 指向安装后的 exe，并从安装路径启动
+
 ### Requirement: npm 包是纯启动器，二进制按需下载
 
 npm 包 SHALL NOT 内含任何二进制：包体只有 `bin/` + `lib/` + README/LICENSE（约 10 KB）。
