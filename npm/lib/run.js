@@ -72,7 +72,7 @@ const CHANNEL_ENV = "REPLY9842_CHANNEL";
 // 这条路径会长期生效，所以必须与 rs 仓库上真实存在的 v<version> 对齐
 // （当前对应 rs 仓库的 v0.2.14），并随版本一起往前推——钉在旧版会让用户
 // 永远跑不到新二进制。
-const RS_DEFAULT_VERSION = "0.2.15";
+const RS_DEFAULT_VERSION = "0.2.16";
 const RS_CACHE_TTL_MS = 60 * 60 * 1000;
 // 失败后写回的缓存只保活很短时间：既避免每次启动都白等超时，又不会像
 // 旧实现那样把旧缓存续成 1 小时「新鲜」，让新启动器一直跳过版本发现。
