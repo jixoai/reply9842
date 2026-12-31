@@ -991,7 +991,7 @@ test("rsInstalledAppPath：固定且不含版本号的系统应用路径", () =>
     path.join("/Users", "me", "AppData", "Local", "Programs", "reply9842", "reply9842.exe"),
   );
   // 目标路径与 version 无关：升级不能换目录。
-  assert.strictEqual(rsInstalledAppPath({ platform: "darwin", version: "0.2.16" }), rsInstalledAppPath({ platform: "darwin" }));
+  assert.strictEqual(rsInstalledAppPath({ platform: "darwin", version: "0.2.17" }), rsInstalledAppPath({ platform: "darwin" }));
 });
 
 test("installRsGui（darwin）：安装到 Applications 固定路径，结构完整且可执行", async () => {
@@ -1008,7 +1008,7 @@ test("installRsGui（darwin）：安装到 Applications 固定路径，结构完
     fs.writeFileSync(exe, "#!/bin/sh\n");
     fs.chmodSync(exe, 0o644);
     const lines = [];
-    const got = await installRsGui(bundle, "0.2.16", {
+    const got = await installRsGui(bundle, "0.2.17", {
       platform: "darwin",
       applicationsDir: apps,
       log: (l) => lines.push(l),
@@ -1038,7 +1038,7 @@ test("installRsGui（darwin）：同版本或旧版不降级，升级原地替�
     };
     const oldPayload = makePayload("1.0.7", "old");
     const newPayload = makePayload("1.0.8", "new");
-    const target = await installRsGui(oldPayload, "0.2.16", { platform: "darwin", applicationsDir: apps });
+    const target = await installRsGui(oldPayload, "0.2.17", { platform: "darwin", applicationsDir: apps });
     const beforeIno = fs.statSync(target).ino;
     const upgradeOpts = {
       platform: "darwin",
@@ -1046,13 +1046,13 @@ test("installRsGui（darwin）：同版本或旧版不降级，升级原地替�
       run: async () => { throw new Error("not running"); },
       sleep: async () => {},
     };
-    const upgraded = await installRsGui(newPayload, "0.2.16", upgradeOpts);
+    const upgraded = await installRsGui(newPayload, "0.2.17", upgradeOpts);
     assert.strictEqual(upgraded, target);
     assert.strictEqual(fs.statSync(target).ino, beforeIno, ".app 目录本身应保留（Dock/Launch Services 身份）");
     assert.ok(fs.existsSync(path.join(target, "Contents", "Resources", "nsh", "new")));
     assert.ok(!fs.existsSync(path.join(target, "Contents", "Resources", "nsh", "old")));
     // 用旧 payload 再装：不应把已安装的新版本降级回去。
-    await installRsGui(oldPayload, "0.2.16", upgradeOpts);
+    await installRsGui(oldPayload, "0.2.17", upgradeOpts);
     assert.ok(fs.existsSync(path.join(target, "Contents", "Resources", "nsh", "new")));
     assert.ok(!fs.existsSync(path.join(target, "Contents", "Resources", "nsh", "old")));
   } finally {
@@ -1072,7 +1072,7 @@ test("installRsGui（windows）：安装到 LOCALAPPDATA/Programs/reply9842 并�
     const payloadExe = path.join(payloadRoot, "reply9842.exe");
     fs.writeFileSync(payloadExe, "MZ fake");
     const calls = [];
-    const got = await installRsGui(payloadExe, "0.2.16", {
+    const got = await installRsGui(payloadExe, "0.2.17", {
       platform: "win32",
       env: { LOCALAPPDATA: local, APPDATA: appdata },
       run: async (cmd, args) => { calls.push([cmd, ...args]); },
@@ -1135,8 +1135,8 @@ test("installRsGui（windows）：升级原地替换且同版本不重复拷贝"
       sleep: async () => {},
       log: () => {},
     };
-    const target = await installRsGui(oldExe, "0.2.16", opts);
-    await installRsGui(newExe, "0.2.16", opts);
+    const target = await installRsGui(oldExe, "0.2.17", opts);
+    await installRsGui(newExe, "0.2.17", opts);
     const root = path.dirname(target);
     assert.ok(fs.existsSync(path.join(root, "nsh", "new")));
     assert.ok(!fs.existsSync(path.join(root, "nsh", "old")));
@@ -1144,7 +1144,7 @@ test("installRsGui（windows）：升级原地替换且同版本不重复拷贝"
     let rewrites = 0;
     const before = fs.readFileSync(target);
     const sameOpts = { ...opts, run: async (cmd) => { if (cmd === "reg") rewrites++; } };
-    await installRsGui(newExe, "0.2.16", sameOpts);
+    await installRsGui(newExe, "0.2.17", sameOpts);
     assert.deepStrictEqual(fs.readFileSync(target), before);
     assert.ok(rewrites >= 1, "命中已安装版本时仍应确保注册存在");
   } finally {
@@ -1157,7 +1157,7 @@ test("installRsGui：dry-run 只报告目标路径，不写盘", async () => {
   try {
     const lines = [];
     const apps = path.join(dir, "Applications");
-    const got = await installRsGui(path.join(dir, "source.app"), "0.2.16", {
+    const got = await installRsGui(path.join(dir, "source.app"), "0.2.17", {
       platform: "darwin",
       applicationsDir: apps,
       dryRun: true,
@@ -1173,13 +1173,13 @@ test("installRsGui：dry-run 只报告目标路径，不写盘", async () => {
 
 // ---- 兜底版本 ----
 
-test("RS_DEFAULT_VERSION 与 rs 仓库真实存在的 v0.2.16 对齐", () => {
+test("RS_DEFAULT_VERSION 与 rs 仓库真实存在的 v0.2.17 对齐", () => {
   // 兜底版本只在「API 不可达且无缓存」时生效，国内这条路径会长期存在：
   // 钉在旧版会让用户永远下载到旧二进制，所以必须跟着金丝雀版本推进。
-  assert.strictEqual(RS_DEFAULT_VERSION, "0.2.16");
+  assert.strictEqual(RS_DEFAULT_VERSION, "0.2.17");
   assert.strictEqual(
     releaseUrl(RS_DEFAULT_VERSION, "cli-darwin-arm64", "rs"),
-    "https://github.com/jixoai/reply9842-rs/releases/download/v0.2.16/cli-darwin-arm64",
+    "https://github.com/jixoai/reply9842-rs/releases/download/v0.2.17/cli-darwin-arm64",
   );
 });
 
@@ -1242,7 +1242,7 @@ test("缓存未过期：直接命中，不发请求", async () => {
   const dir = mkTmpDir();
   try {
     writeCache(dir, {
-      version: "0.2.16",
+      version: "0.2.17",
       assets: ["cli-darwin-arm64", "server-darwin-arm64"],
       checkedAt: NOW - 60_000,
       source: "github",
@@ -1262,7 +1262,7 @@ test("缓存未过期：直接命中，不发请求", async () => {
           throw new Error("不应发请求");
         },
       });
-      assert.strictEqual(r.version, "0.2.16");
+      assert.strictEqual(r.version, "0.2.17");
       assert.deepStrictEqual(r.assets, ["cli-darwin-arm64", "server-darwin-arm64"]);
       assert.strictEqual(r.warning, undefined, "新鲜缓存命中是正常路径，不打印 warning");
     });
@@ -1329,7 +1329,7 @@ test("API 失败 + 过期缓存（>= 默认版本）：继续用旧值并给出 
   const dir = mkTmpDir();
   try {
     writeCache(dir, {
-      version: "0.2.16",
+      version: "0.2.17",
       assets: ["cli-darwin-arm64"],
       checkedAt: NOW - 2 * HOUR,
       source: "github",
@@ -1344,16 +1344,16 @@ test("API 失败 + 过期缓存（>= 默认版本）：继续用旧值并给出 
           throw new Error("api.github.com timeout");
         },
       });
-      assert.strictEqual(r.version, "0.2.16");
+      assert.strictEqual(r.version, "0.2.17");
       assert.deepStrictEqual(r.assets, ["cli-darwin-arm64"]);
       assert.strictEqual(r.source, "github");
-      assert.match(r.warning, /^reply9842: 版本发现失败，沿用缓存 v0\.2\.16/);
+      assert.match(r.warning, /^reply9842: 版本发现失败，沿用缓存 v0\.2\.17/);
       assert.match(r.warning, /可能不是最新/);
 
       // 失败也只缓存一个短 TTL：不能把旧缓存继续当成 1 小时的「新鲜」结果
       const cached = readCache(dir);
       assert.strictEqual(cached.checkedAt, NOW);
-      assert.strictEqual(cached.version, "0.2.16");
+      assert.strictEqual(cached.version, "0.2.17");
       assert.strictEqual(cached.source, "github");
       assert.deepStrictEqual(cached.assets, ["cli-darwin-arm64"]);
     });
@@ -1382,16 +1382,16 @@ test("API 失败 + 无缓存 → version = 0.2.9，写 fallback 缓存，短 TTL
       assert.strictEqual(first.version, RS_DEFAULT_VERSION);
       // 写死字面量：兜底版本必须与 rs 仓库真实存在的 v* tag 对齐，
       // 只跟着常量走的话，常量被改回旧版测试依然全绿。
-      assert.strictEqual(first.version, "0.2.16");
+      assert.strictEqual(first.version, "0.2.17");
       assert.match(first.warning, /^reply9842: 无法获取 Rust 版的最新版本（network down）/);
       assert.match(first.warning, new RegExp(`默认 v${RS_DEFAULT_VERSION.replace(/\./g, "\\.")}`));
-      assert.match(first.warning, /默认 v0\.2\.16/);
+      assert.match(first.warning, /默认 v0\.2\.17/);
       assert.match(first.warning, /REPLY9842_RS_VERSION 指定/);
       assert.ok(calls >= 1, "必须至少尝试一次 API 发现");
 
       const cached = readCache(dir);
       assert.strictEqual(cached.version, RS_DEFAULT_VERSION);
-      assert.strictEqual(cached.version, "0.2.16");
+      assert.strictEqual(cached.version, "0.2.17");
       assert.strictEqual(cached.source, "fallback");
       assert.strictEqual(cached.checkedAt, NOW);
 
@@ -1471,7 +1471,7 @@ test("历史 rs-v* 镜像 tag 不会被新前缀误判为版本 → fallback", a
         },
       });
       assert.strictEqual(r.version, RS_DEFAULT_VERSION);
-      assert.strictEqual(r.version, "0.2.16");
+      assert.strictEqual(r.version, "0.2.17");
       assert.strictEqual(readCache(dir).source, "fallback");
     });
   } finally {
@@ -1505,7 +1505,7 @@ test("API 403/500 → fallback 且不抛，warning 说明原因", async () => {
           },
         });
         assert.strictEqual(r.version, RS_DEFAULT_VERSION);
-        assert.strictEqual(r.version, "0.2.16");
+        assert.strictEqual(r.version, "0.2.17");
         assert.ok(r.warning, "降级必须有可见 warning");
         assert.match(r.warning, new RegExp(`HTTP ${status}`));
         assert.match(r.warning, /REPLY9842_RS_VERSION/);
@@ -1554,7 +1554,7 @@ test("过期缓存刷新失败：checkedAt 重写为当前时间，失败短 TTL
   const dir = mkTmpDir();
   try {
     writeCache(dir, {
-      version: "0.2.16",
+      version: "0.2.17",
       assets: ["cli-darwin-arm64"],
       checkedAt: NOW - 2 * HOUR,
       source: "github",
@@ -1575,7 +1575,7 @@ test("过期缓存刷新失败：checkedAt 重写为当前时间，失败短 TTL
         fetchImpl: failed,
       });
       assert.strictEqual(calls, after, "失败结果只在短 TTL 内缓存");
-      assert.strictEqual(r.version, "0.2.16");
+      assert.strictEqual(r.version, "0.2.17");
       assert.strictEqual(r.warning, undefined, "缓存命中不再重复提示");
 
       const retry = await resolveRsVersion({
@@ -1586,7 +1586,7 @@ test("过期缓存刷新失败：checkedAt 重写为当前时间，失败短 TTL
         fetchImpl: failed,
       });
       assert.ok(calls > after, "超过失败 TTL 必须重新请求");
-      assert.strictEqual(retry.version, "0.2.16");
+      assert.strictEqual(retry.version, "0.2.17");
       assert.match(retry.warning, /版本发现失败/);
     });
   } finally {
@@ -1598,7 +1598,7 @@ test("缓存 TTL 恰好 1 小时 → 视为过期并重新请求", async () => {
   const dir = mkTmpDir();
   try {
     writeCache(dir, {
-      version: "0.2.16",
+      version: "0.2.17",
       assets: ["cli-darwin-arm64"],
       checkedAt: NOW - HOUR,
       source: "github",
@@ -1613,13 +1613,13 @@ test("缓存 TTL 恰好 1 小时 → 视为过期并重新请求", async () => {
         fetchImpl: async (url) => {
           if (url === RS_RELEASES_API) {
             calls++;
-            return apiResponse([{ draft: false, tag_name: "v0.2.16", assets: [] }]);
+            return apiResponse([{ draft: false, tag_name: "v0.2.17", assets: [] }]);
           }
           throw new Error("down");
         },
       });
       assert.strictEqual(calls, 1, "恰好 1 小时的缓存必须重新请求");
-      assert.strictEqual(r.version, "0.2.16");
+      assert.strictEqual(r.version, "0.2.17");
       assert.strictEqual(r.warning, undefined);
     });
   } finally {
@@ -1666,7 +1666,7 @@ test("缓存 checkedAt 在未来 → 视为过期并重新请求", async () => {
   const dir = mkTmpDir();
   try {
     writeCache(dir, {
-      version: "0.2.16",
+      version: "0.2.17",
       assets: [],
       checkedAt: NOW + HOUR,
       source: "github",
@@ -1759,7 +1759,7 @@ test("版本发现：gh CLI 成功时优先采用，fetch 完全不调用", asyn
       ghRunner: (args) => {
         ghCalls.push(args);
         return ghOk([
-          { draft: false, prerelease: true, tag_name: "v0.2.16", assets: [{ name: "cli-darwin-arm64" }] },
+          { draft: false, prerelease: true, tag_name: "v0.2.17", assets: [{ name: "cli-darwin-arm64" }] },
         ])();
       },
       env: {},
@@ -1767,14 +1767,14 @@ test("版本发现：gh CLI 成功时优先采用，fetch 完全不调用", asyn
         throw new Error("gh 成功时不应调用 fetch");
       },
     });
-    assert.strictEqual(r.version, "0.2.16");
+    assert.strictEqual(r.version, "0.2.17");
     assert.deepStrictEqual(r.assets, ["cli-darwin-arm64"]);
     assert.strictEqual(r.source, "github");
     assert.strictEqual(r.warning, undefined);
     assert.deepStrictEqual(ghCalls, [RS_GH_ARGS], "应调用 gh api repos/jixoai/reply9842-rs/releases?per_page=100");
     assert.deepStrictEqual(RS_GH_ARGS, ["api", "repos/jixoai/reply9842-rs/releases?per_page=100"]);
     const cached = readCache(dir);
-    assert.strictEqual(cached.version, "0.2.16");
+    assert.strictEqual(cached.version, "0.2.17");
     assert.strictEqual(cached.checkedAt, NOW);
   } finally {
     rmDir(dir);
@@ -1803,13 +1803,13 @@ test("版本发现：gh 缺失 / 非零退出 / 输出非 JSON 都静默回落�
           calls.push(url);
           if (url === RS_RELEASES_API) {
             return apiResponse([
-              { draft: false, prerelease: true, tag_name: "v0.2.16", assets: [{ name: "cli-darwin-arm64" }] },
+              { draft: false, prerelease: true, tag_name: "v0.2.17", assets: [{ name: "cli-darwin-arm64" }] },
             ]);
           }
           throw new Error("direct 已成功，不应再请求镜像");
         },
       });
-      assert.strictEqual(r.version, "0.2.16");
+      assert.strictEqual(r.version, "0.2.17");
       assert.deepStrictEqual(calls, [RS_RELEASES_API]);
       assert.strictEqual(r.warning, undefined);
     } finally {
@@ -1833,13 +1833,13 @@ test("版本发现：直连 API 失败 → 按默认镜像顺序尝试，gh-prox
         if (url === RS_RELEASES_API) throw new Error("api.github.com unreachable");
         if (url === mirrorUrl) {
           return apiResponse([
-            { draft: false, prerelease: true, tag_name: "v0.2.16", assets: [{ name: "cli-darwin-arm64" }] },
+            { draft: false, prerelease: true, tag_name: "v0.2.17", assets: [{ name: "cli-darwin-arm64" }] },
           ]);
         }
         throw new Error(`unexpected URL: ${url}`);
       },
     });
-    assert.strictEqual(r.version, "0.2.16");
+    assert.strictEqual(r.version, "0.2.17");
     assert.deepStrictEqual(r.assets, ["cli-darwin-arm64"]);
     assert.strictEqual(r.source, "github");
     assert.strictEqual(calls[0], RS_RELEASES_API, "默认列表含直连，先试直连一次");
@@ -1863,12 +1863,12 @@ test("版本发现：REPLY9842_MIRROR 只配镜像时不偷偷直连，配置非
       fetchImpl: async (url) => {
         calls.push(url);
         if (url === mirrorUrl) {
-          return apiResponse([{ draft: false, tag_name: "v0.2.16", assets: [] }]);
+          return apiResponse([{ draft: false, tag_name: "v0.2.17", assets: [] }]);
         }
         throw new Error(`unexpected URL: ${url}`);
       },
     });
-    assert.strictEqual(r.version, "0.2.16");
+    assert.strictEqual(r.version, "0.2.17");
     assert.deepStrictEqual(calls, [mirrorUrl], "显式只配镜像时不得访问直连 URL");
 
     const dir2 = mkTmpDir();
@@ -1882,12 +1882,12 @@ test("版本发现：REPLY9842_MIRROR 只配镜像时不偷偷直连，配置非
         fetchImpl: async (url) => {
           directCalls.push(url);
           if (url === RS_RELEASES_API) {
-            return apiResponse([{ draft: false, tag_name: "v0.2.16", assets: [] }]);
+            return apiResponse([{ draft: false, tag_name: "v0.2.17", assets: [] }]);
           }
           throw new Error("unexpected");
         },
       });
-      assert.strictEqual(r2.version, "0.2.16");
+      assert.strictEqual(r2.version, "0.2.17");
       assert.deepStrictEqual(directCalls, [RS_RELEASES_API], "镜像配置非法时退回直连，不抛异常");
     } finally {
       rmDir(dir2);
@@ -1950,13 +1950,13 @@ test("版本发现：gh-proxy 改写 Location（/#https://github.com/...）仍�
         if (url === `https://gh-proxy.com/${RS_RELEASES_LATEST}`) {
           return httpResponse({
             status: 302,
-            headers: { location: "/#https://github.com/jixoai/reply9842-rs/releases/tag/v0.2.16" },
+            headers: { location: "/#https://github.com/jixoai/reply9842-rs/releases/tag/v0.2.17" },
           });
         }
         throw new Error(`unexpected URL: ${url}`);
       },
     });
-    assert.strictEqual(r.version, "0.2.16");
+    assert.strictEqual(r.version, "0.2.17");
     assert.strictEqual(r.source, "latest");
     assert.strictEqual(r.assets, null);
   } finally {
@@ -1970,8 +1970,8 @@ test("版本发现：releases/latest 302 到 /releases（prerelease 仓库无 la
     const atomUrl = `https://github.com/${RS_RELEASE_REPO}/releases.atom`;
     const calls = [];
     const feed = atomFeed([
-      atomEntry("v0.2.16", `https://github.com/${RS_RELEASE_REPO}/releases/tag/v0.2.16`),
-      atomEntry("v0.2.16", `https://github.com/${RS_RELEASE_REPO}/releases/tag/v0.2.16`),
+      atomEntry("v0.2.17", `https://github.com/${RS_RELEASE_REPO}/releases/tag/v0.2.17`),
+      atomEntry("v0.2.17", `https://github.com/${RS_RELEASE_REPO}/releases/tag/v0.2.17`),
     ]);
     const r = await resolveRsVersion({
       cacheRoot: dir,
@@ -1993,7 +1993,7 @@ test("版本发现：releases/latest 302 到 /releases（prerelease 仓库无 la
         throw new Error(`unexpected URL: ${url}`);
       },
     });
-    assert.strictEqual(r.version, "0.2.16", "取第一个 entry，而不是最后一个");
+    assert.strictEqual(r.version, "0.2.17", "取第一个 entry，而不是最后一个");
     assert.strictEqual(r.assets, null, "Atom 只给版本号，assets 未知");
     assert.strictEqual(r.source, "atom");
     assert.ok(calls.includes(RS_RELEASES_LATEST));
@@ -2010,7 +2010,7 @@ test("版本发现：直连 Atom 失败 → gh-proxy 的 Atom feed 兜底成功"
     const atomProxyUrl = `https://gh-proxy.com/${RS_RELEASES_ATOM}`;
     const calls = [];
     const feed = atomFeed([
-      atomEntry("v0.2.16", `https://github.com/${RS_RELEASE_REPO}/releases/tag/v0.2.16`),
+      atomEntry("v0.2.17", `https://github.com/${RS_RELEASE_REPO}/releases/tag/v0.2.17`),
     ]);
     const r = await resolveRsVersion({
       cacheRoot: dir,
@@ -2034,7 +2034,7 @@ test("版本发现：直连 Atom 失败 → gh-proxy 的 Atom feed 兜底成功"
         throw new Error(`unexpected URL: ${url}`);
       },
     });
-    assert.strictEqual(r.version, "0.2.16");
+    assert.strictEqual(r.version, "0.2.17");
     assert.strictEqual(r.source, "atom");
     assert.ok(calls.includes(atomProxyUrl), "应尝试 gh-proxy 的 Atom feed");
   } finally {
@@ -2061,12 +2061,12 @@ test("版本发现：所有路径都失败且缓存版本 0.2.4 落后于内置 
       },
     });
     assert.strictEqual(r.version, RS_DEFAULT_VERSION);
-    assert.strictEqual(r.version, "0.2.16");
+    assert.strictEqual(r.version, "0.2.17");
     assert.strictEqual(r.source, "fallback");
     assert.match(r.warning, /版本发现失败|无法获取 Rust 版的最新版本/);
-    assert.match(r.warning, /默认 v0\.2\.16/);
+    assert.match(r.warning, /默认 v0\.2\.17/);
     const cached = readCache(dir);
-    assert.strictEqual(cached.version, "0.2.16");
+    assert.strictEqual(cached.version, "0.2.17");
     assert.strictEqual(cached.source, "fallback");
     assert.strictEqual(cached.checkedAt, NOW);
   } finally {
@@ -2108,7 +2108,7 @@ test("版本发现：全部失败 + 缓存 >= 默认版本 → 用缓存，check
   const dir = mkTmpDir();
   try {
     writeCache(dir, {
-      version: "0.2.16",
+      version: "0.2.17",
       assets: ["cli-darwin-arm64"],
       checkedAt: NOW - 2 * HOUR,
       source: "github",
@@ -2125,9 +2125,9 @@ test("版本发现：全部失败 + 缓存 >= 默认版本 → 用缓存，check
       env: {},
       fetchImpl: fail,
     });
-    assert.strictEqual(first.version, "0.2.16");
+    assert.strictEqual(first.version, "0.2.17");
     assert.deepStrictEqual(first.assets, ["cli-darwin-arm64"]);
-    assert.match(first.warning, /^reply9842: 版本发现失败，沿用缓存 v0\.2\.16（可能不是最新）。$/);
+    assert.match(first.warning, /^reply9842: 版本发现失败，沿用缓存 v0\.2\.17（可能不是最新）。$/);
     const cached = readCache(dir);
     assert.strictEqual(cached.checkedAt, NOW);
 
@@ -2139,7 +2139,7 @@ test("版本发现：全部失败 + 缓存 >= 默认版本 → 用缓存，check
       env: {},
       fetchImpl: fail,
     });
-    assert.strictEqual(within.version, "0.2.16");
+    assert.strictEqual(within.version, "0.2.17");
     assert.strictEqual(within.warning, undefined, "失败短 TTL 内命中缓存不重复提示");
     assert.strictEqual(fetches, fetchesAfterFirst, "NOW+1min 不应重试");
 
@@ -2151,7 +2151,7 @@ test("版本发现：全部失败 + 缓存 >= 默认版本 → 用缓存，check
       fetchImpl: fail,
     });
     assert.ok(fetches > fetchesAfterFirst, "NOW+6min 超过 5 分钟失败 TTL，必须重试");
-    assert.strictEqual(afterTtl.version, "0.2.16");
+    assert.strictEqual(afterTtl.version, "0.2.17");
   } finally {
     rmDir(dir);
   }
@@ -2169,14 +2169,14 @@ test("版本发现：非法 tag 在所有路径都跳过（gh / API / latest / A
           { draft: false, tag_name: "v../etc/passwd", assets: [] },
           { draft: false, tag_name: "rs-v0.9.9", assets: [] },
           { draft: true, tag_name: "v0.9.8", assets: [] },
-          { draft: false, tag_name: "v0.2.16", assets: [] },
+          { draft: false, tag_name: "v0.2.17", assets: [] },
         ]),
         env: {},
         fetchImpl: async () => {
           throw new Error("gh 已成功不应 fetch");
         },
       });
-      assert.strictEqual(r.version, "0.2.16");
+      assert.strictEqual(r.version, "0.2.17");
     } finally {
       rmDir(dir);
     }
@@ -2277,14 +2277,14 @@ test("版本发现：assets 未知（Atom 发现）时 ensureBinary/ensureRsGui 
             status: 200,
             text: async () =>
               atomFeed([
-                atomEntry("v0.2.16", `https://github.com/${RS_RELEASE_REPO}/releases/tag/v0.2.16`),
+                atomEntry("v0.2.17", `https://github.com/${RS_RELEASE_REPO}/releases/tag/v0.2.17`),
               ]),
           };
         }
         throw new Error(`unexpected URL: ${url}`);
       },
     });
-    assert.strictEqual(r.version, "0.2.16");
+    assert.strictEqual(r.version, "0.2.17");
     // ensureRsGui 的预检条件是 Array.isArray(assets) && assets.length > 0；
     // assets 为 null 时不应因「列表里没有 zip」提前报错，而应进入下载阶段。
     let downloaded = false;
